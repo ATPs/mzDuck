@@ -69,6 +69,7 @@ class MzDuckFile:
         no_chromatograms=False,
         chromatograms_only=False,
         issue_mode="warn",
+        round_intensity=True,
     ) -> "MzDuckFile":
         output = convert_mzml_to_mzduck(
             mzml_path,
@@ -92,6 +93,7 @@ class MzDuckFile:
             no_chromatograms=no_chromatograms,
             chromatograms_only=chromatograms_only,
             issue_mode=issue_mode,
+            round_intensity=round_intensity,
         )
         return cls.open(output, read_only=False)
 
@@ -1096,6 +1098,9 @@ def inspect_v3(handle):
     elif table_exists(handle.conn, "mgf"):
         row = handle.conn.execute("SELECT MIN(scan_number), MAX(scan_number), MIN(rt_seconds), MAX(rt_seconds) FROM mgf").fetchone()
         scan_range, rt_range = [row[0], row[1]], [row[2], row[3]]
+    parquet_version = None
+    if handle.manifest is not None:
+        parquet_version = (handle.manifest.get("container") or {}).get("parquet_version")
     return {
         "schema_version": "3", "container_format": handle.container_format,
         "source_filename": meta.get("source_filename"), "source_compression": meta.get("source_compression"),
@@ -1109,6 +1114,8 @@ def inspect_v3(handle):
         "scan_number_range": scan_range, "rt_range": rt_range,
         "unresolved_error_count": int(meta.get("unresolved_error_count") or 0),
         "warning_count": int(meta.get("warning_count") or 0), "rt_unit": "second",
+        "intensity_rounding": meta.get("intensity_rounding") or "none",
+        "parquet_version": parquet_version,
         "tables": tables, "file_size": file_size,
     }
 

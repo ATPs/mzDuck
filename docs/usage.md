@@ -20,6 +20,20 @@ mzduck convert input.mzML.gz -o parquet-dir \
 mzduck convert input.mzML.gz -o parquet.zip --parquet-zip --overwrite
 ```
 
+Parquet V2 encoding and intensity-array rounding are enabled by default. Both
+are explicit and independently reversible:
+
+```bash
+mzduck convert input.mzML -o exact.mzduck --no-round-intensity --overwrite
+mzduck convert input.mzML -o parquet-v1 --parquet --no-parquet-v2 --overwrite
+mzduck mzml-mgf input.mzML -o exact-v1.mgf.parquet \
+  --no-round-intensity --no-parquet-v2 --overwrite
+```
+
+Rounding uses half-away-from-zero for finite intensity-array values and keeps
+the original float32/float64 dtype. Non-finite values, integer/raw arrays, and
+TIC/base-peak/precursor intensity scalars are unchanged.
+
 Content handling is explicit:
 
 ```bash
@@ -59,12 +73,26 @@ mzduck diff input.mzML output.mzduck
 mzduck diff left.mzduck right.mzduck --ppm 5 --atol 1e-8 --json
 ```
 
-Validation checks dense identities and ordinals, references, array/parameter unions, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
+Validation checks dense identities and ordinals, references, array/parameter unions, rounded-intensity invariants, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype; when exactly one input records the standard intensity-rounding policy, the unrounded side is normalized with that policy before intensity comparison. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
 
 ## Python API
 
 ```python
 from mzduck import MzDuckFile, diff_paths, validate_path
+from mzduck.import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
+
+convert_mzml_to_parquet(
+    "input.mzML",
+    "parquet-dir",
+    parquet_v2=True,
+    round_intensity=True,
+)
+convert_mzml_to_mgf_parquet(
+    "input.mzML",
+    "output.mgf.parquet",
+    parquet_v2=False,
+    round_intensity=False,
+)
 
 with MzDuckFile.open("output.mzduck") as db:
     first = db.get_spectrum_by_index(0)
@@ -80,7 +108,7 @@ print(diff_paths("input.mzML", "output.mzduck").as_dict())
 
 `spectrum_index` is the stable dense identity. `scan_number` is nullable and may repeat; `get_spectrum(scan_number)` raises `AmbiguousLookupError` for repeated values. Retention and chromatogram time are exposed in seconds, and ion injection time in milliseconds.
 
-The same API opens DuckDB files, Parquet directories, and Parquet ZIP files. Parquet handles are read-only.
+The same API opens DuckDB files, Parquet directories, and Parquet ZIP files. Parquet handles are read-only; full Parquet containers rebuild the derived `mgf` view in memory and support MGF export.
 
 ## SQL
 

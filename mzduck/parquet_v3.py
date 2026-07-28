@@ -26,6 +26,7 @@ def convert_mzml_to_parquet_v3(
     batch_size=5000,
     parquet_compression="zstd",
     parquet_compression_level=6,
+    parquet_v2=True,
     compute_sha256=True,
     indexes=(),
     **import_options,
@@ -60,6 +61,7 @@ def convert_mzml_to_parquet_v3(
             container_kind="parquet-zip" if zip_output else "parquet",
             compression=parquet_compression,
             compression_level=parquet_compression_level,
+            parquet_v2=parquet_v2,
         )
         if zip_output:
             with zipfile.ZipFile(staging_zip, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -79,7 +81,15 @@ def convert_mzml_to_parquet_v3(
             shutil.rmtree(staging_dir)
 
 
-def export_database_to_parquet(database, directory, *, container_kind, compression, compression_level):
+def export_database_to_parquet(
+    database,
+    directory,
+    *,
+    container_kind,
+    compression,
+    compression_level,
+    parquet_v2,
+):
     conn = duckdb.connect(str(database), read_only=True)
     try:
         base_manifest = json.loads(
@@ -100,11 +110,18 @@ def export_database_to_parquet(database, directory, *, container_kind, compressi
                 view = conn.execute(query, [container_kind]).to_arrow_table()
                 conn.register("_mzduck_parquet_metadata", view)
                 try:
-                    copy_query(conn, "SELECT * FROM _mzduck_parquet_metadata", sql_path, compression, compression_level)
+                    copy_query(
+                        conn,
+                        "SELECT * FROM _mzduck_parquet_metadata",
+                        sql_path,
+                        compression,
+                        compression_level,
+                        parquet_v2,
+                    )
                 finally:
                     conn.unregister("_mzduck_parquet_metadata")
             else:
-                copy_query(conn, f'SELECT * FROM "{name}"', sql_path, compression, compression_level)
+                copy_query(conn, f'SELECT * FROM "{name}"', sql_path, compression, compression_level, parquet_v2)
             row_count = parquet_row_count(member)
             try:
                 role = relation_spec(name)["role"]
@@ -125,7 +142,11 @@ def export_database_to_parquet(database, directory, *, container_kind, compressi
                 }
             )
         manifest = dict(base_manifest)
-        manifest["container"] = dict(manifest["container"], kind=container_kind)
+        manifest["container"] = dict(
+            manifest["container"],
+            kind=container_kind,
+            parquet_version="v2" if parquet_v2 else "v1",
+        )
         manifest["relations"] = relations
         (directory / MANIFEST_NAME).write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -136,8 +157,13 @@ def export_database_to_parquet(database, directory, *, container_kind, compressi
         conn.close()
 
 
-def copy_query(conn, query, path, compression, level):
-    options = ["FORMAT PARQUET", f"COMPRESSION '{compression}'"]
+def copy_query(conn, query, path, compression, level, parquet_v2=True):
+    version = "V2" if parquet_v2 else "V1"
+    options = [
+        "FORMAT PARQUET",
+        f"COMPRESSION '{compression}'",
+        f"PARQUET_VERSION '{version}'",
+    ]
     if compression == "zstd":
         options.append(f"COMPRESSION_LEVEL {int(level)}")
     conn.execute(f"COPY ({query}) TO '{path}' ({', '.join(options)})")

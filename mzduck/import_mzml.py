@@ -217,6 +217,7 @@ def convert_mzml_to_mzduck(
     no_chromatograms=False,
     chromatograms_only=False,
     issue_mode="warn",
+    round_intensity=True,
 ):
     """Convert one mzML run into a schema-v3 mzDuck database."""
     indexes = list(index or ())
@@ -242,6 +243,7 @@ def convert_mzml_to_mzduck(
         no_chromatograms=no_chromatograms,
         chromatograms_only=chromatograms_only,
         issue_mode=issue_mode,
+        round_intensity=round_intensity,
     )
     return result.path
 
@@ -594,6 +596,8 @@ def convert_mzml_to_parquet(
     batch_size=5000,
     parquet_compression="zstd",
     parquet_compression_level=6,
+    parquet_v2=True,
+    round_intensity=True,
     index=(),
     index_scan=False,
     index_scan_number=False,
@@ -621,6 +625,8 @@ def convert_mzml_to_parquet(
         batch_size=batch_size,
         parquet_compression=parquet_compression,
         parquet_compression_level=parquet_compression_level,
+        parquet_v2=parquet_v2,
+        round_intensity=round_intensity,
         compute_sha256=compute_sha256,
         indexes=indexes,
         issue_mode=issue_mode,
@@ -712,6 +718,8 @@ def convert_mzml_to_mgf_parquet(
     batch_size=5000,
     compression="zstd",
     compression_level=6,
+    parquet_v2=True,
+    round_intensity=True,
     start_scan=None,
     end_scan=None,
     _return_issue_count=False,
@@ -745,6 +753,7 @@ def convert_mzml_to_mgf_parquet(
                 duckdb_compression="auto",
                 compute_sha256=False,
                 ms2_mgf_only=True,
+                round_intensity=round_intensity,
                 start_scan=start_scan,
                 end_scan=end_scan,
             )
@@ -775,6 +784,11 @@ def convert_mzml_to_mgf_parquet(
                 temp_output,
                 compression=compression,
                 compression_level=compression_level,
+                parquet_v2=parquet_v2,
+                kv_metadata={
+                    "mzduck_parquet_version": "v2" if parquet_v2 else "v1",
+                    "mzduck_round_intensity": str(bool(round_intensity)).lower(),
+                },
             )
         finally:
             conn.close()
@@ -1014,10 +1028,12 @@ def copy_query_to_parquet(
     *,
     compression: str,
     compression_level: int,
+    parquet_v2: bool = True,
+    kv_metadata: dict[str, str] | None = None,
 ):
     sql = (
         f"COPY ({query}) TO '{duckdb_sql_string(output_path)}' "
-        f"({parquet_copy_options(compression, compression_level)})"
+        f"({parquet_copy_options(compression, compression_level, parquet_v2=parquet_v2, kv_metadata=kv_metadata)})"
     )
     conn.execute(sql)
 
@@ -1077,14 +1093,25 @@ def mgf_parquet_rt_seconds_expression(rt_unit: str) -> str:
     return f"CAST(rt AS DOUBLE) * {format(float(seconds_per_unit), '.15g')}"
 
 
-def parquet_copy_options(compression: str, compression_level: int):
-    options = ["FORMAT PARQUET"]
+def parquet_copy_options(
+    compression: str,
+    compression_level: int,
+    *,
+    parquet_v2: bool = True,
+    kv_metadata: dict[str, str] | None = None,
+):
+    options = ["FORMAT PARQUET", f"PARQUET_VERSION '{'V2' if parquet_v2 else 'V1'}'"]
     compression = validate_compression(compression)
     if compression == "zstd":
         options.append("COMPRESSION 'zstd'")
         options.append(f"COMPRESSION_LEVEL {int(compression_level)}")
     elif compression == "uncompressed":
         options.append("COMPRESSION 'uncompressed'")
+    if kv_metadata:
+        entries = ", ".join(
+            f"{key}: '{duckdb_sql_string(value)}'" for key, value in kv_metadata.items()
+        )
+        options.append(f"KV_METADATA {{{entries}}}")
     return ", ".join(options)
 
 

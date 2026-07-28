@@ -69,6 +69,19 @@ def mount_parquet_directory(conn, directory: Path):
         conn.execute(f'CREATE VIEW "{name}" AS SELECT * FROM read_parquet(\'{sql_path}\')')
     if not relation_exists(conn, "run_metadata"):
         raise ValueError("Parquet mzDuck container is missing run_metadata")
+    profile_row = conn.execute(
+        "SELECT value FROM run_metadata WHERE key='profile'"
+    ).fetchone()
+    profile = profile_row[0] if profile_row else "full"
+    if (
+        profile == "full"
+        and relation_exists(conn, "spectra")
+        and relation_exists(conn, "spectrum_data")
+        and not relation_exists(conn, "mgf")
+    ):
+        from .schema_v3 import create_full_mgf_view
+
+        create_full_mgf_view(conn)
     return manifest
 
 

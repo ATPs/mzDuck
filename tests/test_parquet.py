@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import zipfile
 
 import duckdb
 
+from mzduck import MzDuckFile
 from mzduck.cli import main
 
 
@@ -23,6 +25,23 @@ def parquet_columns(path):
             [str(path)],
         ).fetchall()
         return [row[0] for row in rows]
+    finally:
+        conn.close()
+
+
+def parquet_format_version(path):
+    return parquet_scalar(path, "SELECT format_version FROM parquet_file_metadata('{path}')")
+
+
+def parquet_kv_metadata(path):
+    conn = duckdb.connect()
+    try:
+        return {
+            key.decode(): value.decode()
+            for key, value in conn.execute(
+                "SELECT key, value FROM parquet_kv_metadata(?)", [str(path)]
+            ).fetchall()
+        }
     finally:
         conn.close()
 
@@ -56,6 +75,19 @@ def test_cli_convert_parquet_directory_omits_empty_tables(tiny_mzml, tmp_path):
         output / "run_metadata.parquet",
         "SELECT value FROM read_parquet('{path}') WHERE key = 'container_format'",
     ) == "parquet"
+    assert {
+        parquet_format_version(path)
+        for path in output.glob("*.parquet")
+    } == {2}
+    manifest = json.loads((output / "mzduck_manifest.json").read_text())
+    assert manifest["container"]["parquet_version"] == "v2"
+    with MzDuckFile.open(output) as handle:
+        assert handle.inspect()["parquet_version"] == "v2"
+        assert handle.inspect()["intensity_rounding"] == "half_away_from_zero"
+        assert handle.query("SELECT COUNT(*) FROM mgf").fetchone()[0] == 2
+        mgf_output = tmp_path / "container.mgf"
+        handle.to_mgf(mgf_output)
+        assert mgf_output.is_file()
 
 
 def test_cli_convert_parquet_zip_uses_stored_members(tiny_mzml, tmp_path):
@@ -86,6 +118,42 @@ def test_cli_convert_parquet_zip_uses_stored_members(tiny_mzml, tmp_path):
         tmp_path / "spectra.parquet",
         "SELECT COUNT(*) FROM read_parquet('{path}')",
     ) == 2
+    assert parquet_format_version(tmp_path / "spectra.parquet") == 2
+
+
+def test_cli_convert_parquet_outputs_can_disable_v2_and_rounding(tiny_mzml, tmp_path):
+    for container_option, output_name in (
+        ("--parquet", "tiny-v1-exact"),
+        ("--parquet-zip", "tiny-v1-exact.zip"),
+    ):
+        output = tmp_path / output_name
+        assert main(
+            [
+                "convert",
+                str(tiny_mzml),
+                "-o",
+                str(output),
+                container_option,
+                "--overwrite",
+                "--no-sha256",
+                "--no-parquet-v2",
+                "--no-round-intensity",
+            ]
+        ) == 0
+
+        if container_option == "--parquet-zip":
+            root = tmp_path / "unzipped-v1-exact"
+            with zipfile.ZipFile(output) as archive:
+                archive.extractall(root)
+        else:
+            root = output
+
+        assert {parquet_format_version(path) for path in root.glob("*.parquet")} == {1}
+        manifest = json.loads((root / "mzduck_manifest.json").read_text())
+        assert manifest["container"]["parquet_version"] == "v1"
+        with MzDuckFile.open(output) as handle:
+            assert handle.inspect()["parquet_version"] == "v1"
+            assert handle.inspect()["intensity_rounding"] == "none"
 
 
 def test_parquet_keeps_raw_filter_scan_values(tiny_raw_filter_mzml, tmp_path):
@@ -162,6 +230,33 @@ def test_cli_mzml_mgf_writes_single_self_describing_parquet(tiny_mzml, tmp_path)
         output,
         "SELECT rt_seconds FROM read_parquet('{path}') WHERE scan_number = 1",
     ) == 90.0
+    assert parquet_format_version(output) == 2
+    assert parquet_kv_metadata(output) == {
+        "mzduck_parquet_version": "v2",
+        "mzduck_round_intensity": "true",
+    }
+
+
+def test_cli_mzml_mgf_can_disable_parquet_v2_and_intensity_rounding(tiny_mzml, tmp_path):
+    output = tmp_path / "tiny-v1-exact.mgf.parquet"
+
+    assert main(
+        [
+            "mzml-mgf",
+            str(tiny_mzml),
+            "-o",
+            str(output),
+            "--overwrite",
+            "--no-parquet-v2",
+            "--no-round-intensity",
+        ]
+    ) == 0
+
+    assert parquet_format_version(output) == 1
+    assert parquet_kv_metadata(output) == {
+        "mzduck_parquet_version": "v1",
+        "mzduck_round_intensity": "false",
+    }
 
 
 def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_path):

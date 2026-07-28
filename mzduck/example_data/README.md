@@ -3,7 +3,7 @@
 This directory contains a tiny centroid-MS2 example set:
 
 - `tiny.mzML`: source mzML with two MS2 spectra and five total peaks.
-- `tiny.mzduck`: current schema-v3 mzDuck conversion of `tiny.mzML`.
+- `tiny.mzduck`: current schema-v3 mzDuck conversion of `tiny.mzML`, using the default half-away-from-zero intensity policy.
 - `tiny-v2.mzduck`: immutable historical schema-v2 compatibility fixture.
 - `tiny.mgf`: MGF export from `tiny.mzduck`.
 

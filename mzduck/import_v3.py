@@ -362,6 +362,7 @@ def convert_mzml_to_mzduck_v3(
     end_index=None,
     no_chromatograms=False,
     chromatograms_only=False,
+    round_intensity=True,
     mgf_title_source=None,
 ) -> ConversionResult:
     source = Path(mzml_path)
@@ -374,6 +375,7 @@ def convert_mzml_to_mzduck_v3(
         ms1_only=ms1_only, start_scan=start_scan, end_scan=end_scan,
         start_index=start_index, end_index=end_index,
         no_chromatograms=no_chromatograms, chromatograms_only=chromatograms_only,
+        round_intensity=bool(round_intensity),
     )
     staging = output.with_name(f".{output.name}.v3-staging.{uuid.uuid4().hex}.duckdb")
     compact = output.with_name(f".{output.name}.v3-compact.{uuid.uuid4().hex}.duckdb")
@@ -527,6 +529,7 @@ def build_initial_metadata(source, output, compute_sha256, options, compression,
             "duckdb_storage_codecs": "{}",
             "rt_unit": "second",
             "ion_injection_time_unit": "millisecond",
+            "intensity_rounding": "half_away_from_zero" if options["round_intensity"] else "none",
             "mgf_title_source": mgf_title_source or output.stem,
             "source_compression": source_compression_for_path(source),
             "import_options": json.dumps(options, sort_keys=True, separators=(",", ":")),
@@ -895,6 +898,8 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state):
                 sort_keys=True,
                 separators=(",", ":"),
             )
+        if role == "intensity" and physical_dtype in {"f32", "f64"} and state.options["round_intensity"]:
+            data = round_intensity_half_away_from_zero(data)
         definition = {
             "context": context, "role": role,
             "accession": type_param.get("accession") if type_param else None,
@@ -916,6 +921,15 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state):
         state.params.add_many(context, entity_index, "binary_array", params, owner=ordinal, skip=promoted)
         arrays.append({"ordinal": ordinal, "role": role, "definition_id": definition_id, "physical_dtype": physical_dtype, "data": data})
     return arrays
+
+
+def round_intensity_half_away_from_zero(values):
+    """Round finite intensity values to integral values without changing dtype."""
+    result = np.array(values, copy=True)
+    finite = np.isfinite(result)
+    finite_values = result[finite]
+    result[finite] = np.copysign(np.floor(np.abs(finite_values) + 0.5), finite_values)
+    return result
 
 
 def choose_primary_arrays(arrays, roles):
@@ -1182,6 +1196,8 @@ def finalize_metadata(conn, state, issues, metadata, profile):
 
 def feature_list(conn, state, profile):
     features = [profile]
+    if state.options["round_intensity"]:
+        features.append("rounded_intensity")
     if state.included_spectra:
         features.append("spectra")
         representations = {row[0] for row in conn.execute("SELECT DISTINCT representation FROM spectra").fetchall()} if profile == "full" else {1}

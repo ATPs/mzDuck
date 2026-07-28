@@ -45,7 +45,7 @@ Use `mzPeak` when you need the broader format R&D surface, profile/chromatogram 
 Important scope notes:
 
 - exported mzML is intended to be semantically faithful, not byte-identical XML
-- `MzDuckFile.open()` supports DuckDB, Parquet directories, and Parquet ZIP containers
+- `MzDuckFile.open()` supports DuckDB, Parquet directories, and Parquet ZIP containers; full Parquet mounts rebuild the derived `mgf` view in memory
 - `--ms2-mgf-only` preserves the MGF-native contract only, not the full mzML detail layer
 
 ## Installation
@@ -100,6 +100,8 @@ handle = from_mzml(
     "output.mzduck",
     overwrite=True,
     compute_sha256=False,
+    # Set round_intensity=False when exact fractional intensities are required.
+    round_intensity=True,
 )
 
 try:
@@ -223,6 +225,8 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 | `--duckdb-compression-level` | Optional DuckDB Zstandard level. |
 | `--parquet-compression {zstd,uncompressed}` | Parquet compression policy. Default: `zstd`. |
 | `--parquet-compression-level` | Parquet Zstandard level. Default: `6`. |
+| `--parquet-v2`, `--no-parquet-v2` | Enable or disable Parquet V2 encodings for Parquet output. Default: enabled. |
+| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero rounding of finite intensity-array values while retaining float dtype. Default: enabled. |
 | `--index {spectrum,scan,id}` | Create an index; repeat for multiple targets. |
 | `--issue-mode {warn,strict,repair}` | Select content-error handling. Default: `warn`. |
 | `--index-scan` | Create the scan-number index. |
@@ -247,6 +251,7 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 - `--no-ms1` cannot be combined with `--ms1-only`.
 - `--start-scan` cannot be greater than `--end-scan`.
 - In the full profile, `mgf` is a derived compatibility view over normalized v3 relations.
+- Intensity rounding changes arrays only. TIC, base-peak intensity, precursor intensity, and other scalar metadata retain their source values.
 
 ### `mzduck mzml-mgf`
 
@@ -267,6 +272,8 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 | `--batch-size` | Number of spectra inserted per batch. Default: `5000`. |
 | `--parquet-compression {zstd,uncompressed}` | Compression policy for the Parquet file. Default: `zstd`. |
 | `--parquet-compression-level` | Requested Zstandard compression level. Default: `6`. |
+| `--parquet-v2`, `--no-parquet-v2` | Enable or disable Parquet V2 encodings. Default: enabled. |
+| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero intensity-array rounding while retaining float dtype. Default: enabled. |
 | `--start-scan` | Inclusive lower `scan_number` bound. |
 | `--end-scan` | Inclusive upper `scan_number` bound. |
 

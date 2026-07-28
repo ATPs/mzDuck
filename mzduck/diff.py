@@ -13,7 +13,7 @@ import numpy as np
 from lxml import etree
 
 from .file import MzDuckFile
-from .import_v3 import convert_mzml_to_mzduck_v3
+from .import_v3 import convert_mzml_to_mzduck_v3, round_intensity_half_away_from_zero
 
 
 HEADER_KEYS = (
@@ -105,17 +105,30 @@ def diff_paths(left, right, *, ppm=None, atol=None, rtol=None, max_issues=100):
         compare_repairs(left_handle, "left", report)
         compare_repairs(right_handle, "right", report)
         compare_headers(left_handle, right_handle, report)
+        left_rounded = has_rounded_intensity(left_handle)
+        right_rounded = has_rounded_intensity(right_handle)
+        left_spectra = list(left_handle.iter_spectra())
+        right_spectra = list(right_handle.iter_spectra())
+        left_chromatograms = list(left_handle.iter_chromatograms())
+        right_chromatograms = list(right_handle.iter_chromatograms())
+        if left_rounded != right_rounded:
+            if left_rounded:
+                right_spectra = round_entity_intensities(right_spectra)
+                right_chromatograms = round_entity_intensities(right_chromatograms)
+            else:
+                left_spectra = round_entity_intensities(left_spectra)
+                left_chromatograms = round_entity_intensities(left_chromatograms)
         compare_entities(
-            list(left_handle.iter_spectra()),
-            list(right_handle.iter_spectra()),
+            left_spectra,
+            right_spectra,
             SPECTRUM_KEYS,
             "spectra",
             report,
             options,
         )
         compare_entities(
-            list(left_handle.iter_chromatograms()),
-            list(right_handle.iter_chromatograms()),
+            left_chromatograms,
+            right_chromatograms,
             CHROMATOGRAM_KEYS,
             "chromatograms",
             report,
@@ -136,7 +149,12 @@ class ComparableInput:
         if is_mzml(self.path):
             self.temporary = tempfile.TemporaryDirectory(prefix="mzduck-diff-")
             converted = Path(self.temporary.name) / "input.mzduck"
-            convert_mzml_to_mzduck_v3(self.path, converted, compute_sha256=False)
+            convert_mzml_to_mzduck_v3(
+                self.path,
+                converted,
+                compute_sha256=False,
+                round_intensity=False,
+            )
             self.handle = MzDuckFile.open(converted, read_only=True)
         else:
             self.handle = MzDuckFile.open(self.path, read_only=True)
@@ -165,6 +183,25 @@ class DiffOptions:
 def is_mzml(path):
     name = path.name.lower()
     return name.endswith(".mzml") or name.endswith(".mzml.gz")
+
+
+def has_rounded_intensity(handle):
+    return handle.metadata().get("intensity_rounding") == "half_away_from_zero"
+
+
+def round_entity_intensities(entities):
+    rounded = []
+    for entity in entities:
+        entity = dict(entity)
+        arrays = []
+        for array in entity.get("arrays", []):
+            array = dict(array)
+            if array.get("role") == "intensity" and array.get("dtype") in {"f32", "f64"}:
+                array["data"] = round_intensity_half_away_from_zero(array["data"])
+            arrays.append(array)
+        entity["arrays"] = arrays
+        rounded.append(entity)
+    return rounded
 
 
 def compare_repairs(handle, side, report):

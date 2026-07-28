@@ -107,6 +107,7 @@ def validate_v3(handle, report):
     profile = handle.metadata().get("profile") or "full"
     if profile == "mgf-compact":
         validate_compact(conn, report)
+        validate_rounded_intensity(handle, report)
         return
     validate_dense_index(conn, "spectra", "spectrum_index", report)
     validate_dense_index(conn, "chromatograms", "chromatogram_index", report)
@@ -114,8 +115,53 @@ def validate_v3(handle, report):
     validate_ordinals(conn, report)
     validate_references(conn, report)
     validate_arrays(conn, report)
+    validate_rounded_intensity(handle, report)
     validate_params(conn, report)
     validate_manifest_relations(handle, report)
+
+
+def validate_rounded_intensity(handle, report):
+    if handle.metadata().get("intensity_rounding") != "half_away_from_zero":
+        return
+    conn = handle.conn
+    selects = []
+    if table_exists(conn, "mgf") and not table_exists(conn, "spectrum_data"):
+        selects.extend(
+            [
+                "SELECT UNNEST(intensity_f32) AS value FROM mgf WHERE intensity_f32 IS NOT NULL",
+                "SELECT UNNEST(intensity_f64) AS value FROM mgf WHERE intensity_f64 IS NOT NULL",
+            ]
+        )
+    for table in ("spectrum_data", "chromatogram_data"):
+        if table_exists(conn, table):
+            selects.extend(
+                [
+                    f"SELECT UNNEST(intensity_f32) AS value FROM {table} WHERE intensity_f32 IS NOT NULL",
+                    f"SELECT UNNEST(intensity_f64) AS value FROM {table} WHERE intensity_f64 IS NOT NULL",
+                ]
+            )
+    if table_exists(conn, "auxiliary_arrays") and table_exists(conn, "array_definitions"):
+        selects.extend(
+            [
+                "SELECT UNNEST(x.values_f32) AS value FROM auxiliary_arrays x JOIN array_definitions a USING (definition_id) WHERE a.role='intensity' AND x.values_f32 IS NOT NULL",
+                "SELECT UNNEST(x.values_f64) AS value FROM auxiliary_arrays x JOIN array_definitions a USING (definition_id) WHERE a.role='intensity' AND x.values_f64 IS NOT NULL",
+            ]
+        )
+    if not selects:
+        return
+    count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM ("
+            + " UNION ALL ".join(selects)
+            + ") values_ WHERE isfinite(value) AND value != trunc(value)"
+        ).fetchone()[0]
+    )
+    if count:
+        report.add(
+            "error",
+            "rounded_intensity_fractional",
+            f"{count} finite intensity values are fractional despite the recorded half-away-from-zero policy",
+        )
 
 
 def validate_stored_issues(conn, report):

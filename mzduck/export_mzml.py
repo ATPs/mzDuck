@@ -257,7 +257,7 @@ def write_mzml_v3(conn, path, *, mz_precision=None, intensity_precision=None):
                 writer.register("Software", "mzduck")
                 writer.controlled_vocabularies()
                 writer.file_description(file_description_params_v3(spectra))
-                writer.software_list([writer.Software(version=metadata.get("mzduck_version") or "0.2.0", id="mzduck", params=["custom unreleased software tool", "python-psims"])])
+                writer.software_list([writer.Software(version=metadata.get("mzduck_version") or "0.2.1", id="mzduck", params=["custom unreleased software tool", "python-psims"])])
                 writer.instrument_configuration_list([
                     writer.InstrumentConfiguration(
                         id="IC1",

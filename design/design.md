@@ -2,7 +2,7 @@
 
 ## Scope and compatibility
 
-mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.0 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
+mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.1 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
 
 The full profile preserves centroid and profile spectra, mixed polarity, chromatograms, multiple scans and scan windows, multiple precursors and selected ions, activation/product data, arbitrary binary arrays, and typed CV/user parameters. The spectrum-only selection modes exclude chromatograms. `--ms2-mgf-only` is intentionally a smaller MGF-native contract rather than a complete mzML archive.
 
@@ -36,6 +36,13 @@ The full DuckDB profile uses normalized relations:
 
 Supported physical payloads are `f32`, `f64`, `i32`, `i64`, ASCII bytes, and raw bytes. Array definitions are interned so accessions, names, units, source dtype, and encoding metadata are not repeated per entity.
 
+Finite values in decoded floating intensity arrays are rounded half away from
+zero by default while retaining their original f32/f64 physical dtype. The
+policy covers spectrum, chromatogram, and additional intensity arrays. It does
+not alter NaN/Inf, integer/raw/ASCII arrays, TIC, base-peak intensity, precursor
+intensity, or other scalar metadata. `round_intensity=False` and
+`--no-round-intensity` preserve the decoded values exactly.
+
 If an array cannot be decoded without guessing, mzDuck stores the bytes after base64 decoding but before decompression/interpretation. `raw_encoding_json` identifies this as `base64-decoded-encoded-bytes` and retains the compression accessions and encoded length. A raw fallback is an unresolved content error, so warn mode keeps the container but validation and CLI exit status report failure; strict mode stops at the first error. mzML export puts the stored bytes and encoding descriptors back into a binary data array without interpreting them.
 
 ## Import issue policies
@@ -54,7 +61,7 @@ Native IDs and recognized filter strings use exact-or-rule compression only when
 
 All v3 outputs declare schema/profile/writer information and relation row counts in a manifest. DuckDB embeds it in `run_metadata`. Parquet directories and ZIP containers store `mzduck_manifest.json` with member roles, schema hashes, row counts, and SHA-256 checksums. ZIP members use `ZIP_STORED`; readers reject absolute paths, parent traversal, and duplicate members before extraction.
 
-The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only.
+The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only. Full Parquet containers reconstruct the derived `mgf` compatibility view in memory, so MGF export does not require a redundant physical Parquet member.
 
 ## Public API
 
@@ -69,15 +76,15 @@ Primary lookup and iteration methods are:
 
 `mzduck validate` checks the schema, dense keys and ordinals, references, union payloads, array lengths, parameter unions, manifest row counts, stored unresolved issues, and Parquet checksums. Schema-v2 files are checked through the read adapter.
 
-`mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
+`mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. When exactly one side records `half_away_from_zero` intensity rounding, the other side's intensity arrays are normalized with that rule before comparison; incorrect rounded values still fail. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
 
 Both commands use exit code 0 for valid/equal, 1 for content invalid/different, and 2 for argument, I/O, or unreadable-input failures.
 
 ## Compression and performance policy
 
-DuckDB and Parquet compression controls are separate. DuckDB defaults to `auto`; Parquet defaults to Zstd level 6. Requested indexes are explicit (`spectrum`, `scan`, `id`) and unavailable in Parquet containers.
+DuckDB and Parquet compression controls are separate. DuckDB defaults to `auto`; Parquet defaults to Zstd level 6 and `PARQUET_VERSION 'V2'`. `parquet_v2=False` and `--no-parquet-v2` select V1 for every Parquet member, including single-file MGF Parquet. Manifests and MGF Parquet KV metadata record the selected policy. Requested indexes are explicit (`spectrum`, `scan`, `id`) and unavailable in Parquet containers.
 
-The compact profile must not exceed the same-content v2 container and whole-spectrum reads/MGF export may regress by at most 20% against v2. Benchmarks must report the exact corpus, profile, precision, warm-up, repeated measurements, output sizes, and environment. Full v3 stores substantially more content than v2, so full-profile size is not compared as though the payload were identical.
+The compact profile must not exceed the same-content v2 container. For storage optimizations, output size is the primary acceptance criterion; read/export timings are reported for context but are not a release gate. Benchmarks must report the exact corpus, profile, precision, warm-up, repeated measurements, output sizes, and environment. Full v3 stores substantially more content than v2, so full-profile size is not compared as though the payload were identical.
 
 The schema-v3 acceptance benchmark used PRIDE `PXD010154/1556259.mzML.gz`
 (55,814 MS2 spectra). The fresh-copy MGF-compact v3 container was 93,073,408

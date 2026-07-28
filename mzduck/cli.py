@@ -219,6 +219,18 @@ Container modes:
         help="requested zstd compression level for Parquet members",
     )
     convert.add_argument(
+        "--parquet-v2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="use Parquet V2 encodings for Parquet outputs",
+    )
+    convert.add_argument(
+        "--round-intensity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="round finite intensity-array values half away from zero while retaining float dtype",
+    )
+    convert.add_argument(
         "--index-scan-number",
         action="store_true",
         help="deprecated alias for --index-scan",
@@ -337,6 +349,18 @@ Notes:
         type=int,
         default=6,
         help="requested zstd compression level when zstd is used",
+    )
+    mzml_mgf.add_argument(
+        "--parquet-v2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="use Parquet V2 encodings",
+    )
+    mzml_mgf.add_argument(
+        "--round-intensity",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="round finite intensity-array values half away from zero while retaining float dtype",
     )
     mzml_mgf.add_argument(
         "--start-scan",
@@ -517,6 +541,8 @@ def main(argv=None):
                     batch_size=args.batch_size,
                     parquet_compression=args.parquet_compression,
                     parquet_compression_level=args.parquet_compression_level,
+                    parquet_v2=args.parquet_v2,
+                    round_intensity=args.round_intensity,
                     index=args.index,
                     index_scan=args.index_scan,
                     index_scan_number=args.index_scan_number,
@@ -557,6 +583,7 @@ def main(argv=None):
                     no_chromatograms=args.no_chromatograms,
                     chromatograms_only=args.chromatograms_only,
                     issue_mode=args.issue_mode,
+                    round_intensity=args.round_intensity,
                 )
                 unresolved = int(handle.metadata().get("unresolved_error_count") or 0)
                 print_import_issues(handle)
@@ -578,6 +605,8 @@ def main(argv=None):
                 batch_size=args.batch_size,
                 compression=args.parquet_compression,
                 compression_level=args.parquet_compression_level,
+                parquet_v2=args.parquet_v2,
+                round_intensity=args.round_intensity,
                 start_scan=args.start_scan,
                 end_scan=args.end_scan,
                 _return_issue_count=True,

@@ -1,6 +1,6 @@
 """mzDuck: DuckDB-backed storage for mzML spectra and chromatograms."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .file import AmbiguousLookupError, MzDuckFile
 from .examples import example_data_path
@@ -31,6 +31,7 @@ def from_mzml(
     no_chromatograms=False,
     chromatograms_only=False,
     issue_mode="warn",
+    round_intensity=True,
 ):
     """Convert one mzML file into one mzDuck file."""
     return MzDuckFile.from_mzml(
@@ -55,6 +56,7 @@ def from_mzml(
         no_chromatograms=no_chromatograms,
         chromatograms_only=chromatograms_only,
         issue_mode=issue_mode,
+        round_intensity=round_intensity,
     )
 
 

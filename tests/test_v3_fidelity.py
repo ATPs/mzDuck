@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import json
 from copy import deepcopy
 
+import duckdb
 import numpy as np
 import pytest
 from lxml import etree
@@ -122,6 +124,34 @@ def raw_fallback_mzml(tiny_mzml, tmp_path):
     return path, payload
 
 
+def fractional_intensity_mzml(tiny_mzml, tmp_path):
+    path = rich_mzml(tiny_mzml, tmp_path)
+    tree = etree.parse(str(path))
+
+    def replace_primary(parent, values, dtype):
+        old = next(
+            item
+            for item in parent.findall(Q("binaryDataArray"))
+            if item.find(f"{Q('cvParam')}[@accession='MS:1000515']") is not None
+        )
+        parent.replace(old, binary_array(values, dtype, "MS:1000515", "intensity array"))
+
+    spectra = tree.findall(f".//{Q('spectrum')}")
+    first_arrays = spectra[0].find(Q("binaryDataArrayList"))
+    second_arrays = spectra[1].find(Q("binaryDataArrayList"))
+    replace_primary(first_arrays, [0.49, 0.5, 1.5], "<f4")
+    replace_primary(second_arrays, [-0.5, np.inf], "<f8")
+    first_arrays.append(binary_array([2.5, -1.5, np.nan], "<f8", "MS:1000515", "intensity array"))
+    first_arrays.set("count", str(len(first_arrays)))
+
+    chromatogram_arrays = tree.find(f".//{Q('chromatogram')}/{Q('binaryDataArrayList')}")
+    replace_primary(chromatogram_arrays, [10.4, 20.5, 15.6], "<f4")
+
+    output = tmp_path / "fractional-intensity.mzML"
+    tree.write(str(output), encoding="UTF-8", xml_declaration=True)
+    return output
+
+
 def test_mixed_profile_structures_auxiliary_arrays_and_chromatogram(tiny_mzml, tmp_path):
     source = rich_mzml(tiny_mzml, tmp_path)
     output = tmp_path / "rich.mzduck"
@@ -146,6 +176,60 @@ def test_mixed_profile_structures_auxiliary_arrays_and_chromatogram(tiny_mzml, t
         db.to_mzml(roundtrip)
     report = diff_paths(output, roundtrip)
     assert report.equal, report.as_dict()
+
+
+def test_round_intensity_defaults_preserve_float_dtype_and_diff_semantics(tiny_mzml, tmp_path):
+    source = fractional_intensity_mzml(tiny_mzml, tmp_path)
+    rounded_path = tmp_path / "rounded.mzduck"
+    exact_path = tmp_path / "exact.mzduck"
+
+    with MzDuckFile.from_mzml(
+        source, exact_path, compute_sha256=False, round_intensity=False
+    ) as exact:
+        exact_first = exact.get_spectrum_by_index(0)
+        exact_summary = exact_first["summary"]
+        exact_intensities = [array for array in exact_first["arrays"] if array["role"] == "intensity"]
+        assert exact.metadata()["intensity_rounding"] == "none"
+        np.testing.assert_allclose(exact_intensities[0]["data"], [0.49, 0.5, 1.5])
+
+    with MzDuckFile.from_mzml(source, rounded_path, compute_sha256=False) as rounded:
+        first = rounded.get_spectrum_by_index(0)
+        second = rounded.get_spectrum_by_index(1)
+        intensities = [array for array in first["arrays"] if array["role"] == "intensity"]
+        assert rounded.metadata()["intensity_rounding"] == "half_away_from_zero"
+        assert "rounded_intensity" in json.loads(rounded.metadata()["mzduck_manifest"])["features"]
+        assert intensities[0]["data"].dtype == np.dtype("float32")
+        assert intensities[1]["data"].dtype == np.dtype("float64")
+        np.testing.assert_array_equal(intensities[0]["data"], [0.0, 1.0, 2.0])
+        np.testing.assert_array_equal(intensities[1]["data"], [3.0, -2.0, np.nan])
+        np.testing.assert_array_equal(
+            next(array for array in second["arrays"] if array["role"] == "intensity")["data"],
+            [-1.0, np.inf],
+        )
+        chromatogram = rounded.get_chromatogram_by_id("TIC")
+        np.testing.assert_array_equal(
+            next(array for array in chromatogram["arrays"] if array["role"] == "intensity")["data"],
+            [10.0, 21.0, 16.0],
+        )
+        assert first["summary"] == exact_summary
+        assert rounded.inspect()["intensity_rounding"] == "half_away_from_zero"
+
+    assert validate_path(rounded_path).valid
+    assert diff_paths(source, rounded_path).equal
+
+    with duckdb.connect(str(rounded_path)) as conn:
+        values = conn.execute(
+            "SELECT intensity_f32 FROM spectrum_data WHERE spectrum_index=0"
+        ).fetchone()[0]
+        values[0] = 1.25
+        conn.execute(
+            "UPDATE spectrum_data SET intensity_f32=? WHERE spectrum_index=0",
+            [values],
+        )
+    validation = validate_path(rounded_path)
+    assert not validation.valid
+    assert any(issue.code == "rounded_intensity_fractional" for issue in validation.issues)
+    assert not diff_paths(source, rounded_path).equal
 
 
 def test_raw_blob_fallback_warn_strict_export_and_validation(tiny_mzml, tmp_path):

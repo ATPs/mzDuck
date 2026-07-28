@@ -111,3 +111,19 @@ This is the single rolling key-change log for the repository. Append new dated s
 - on PRIDE `PXD010154/1556259.mzML.gz`, the 93,073,408-byte MGF-compact v3 output was smaller than the 117,714,944-byte same-content v2 baseline
 - median v3/v2 performance ratios were 1.153 for 100 whole-spectrum lookups and 0.994 for full MGF export, both within the approved 1.20 limit
 - final conda-base test result: 45 passed, 15 warnings
+
+## 2026-07-28 11:04 Asia/Shanghai
+
+- package 0.2.1 keeps schema v3 and defaults all Parquet writers to DuckDB Parquet V2 encodings
+- decoded floating intensity arrays now default to half-away-from-zero integral values while retaining f32/f64 dtype; scalar intensities and non-finite values remain unchanged
+- added paired CLI switches and keyword-only Python options for Parquet V2 and intensity rounding, with manifest, KV metadata, and inspect provenance
+- semantic diff recognizes the recorded rounding transform, while validation rejects fractional finite values in containers that claim the rounded policy
+- full Parquet mounts now reconstruct the derived `mgf` view in memory, retaining compact physical storage while enabling unified MGF export
+- on PRIDE `PXD010154/1556259.mzML.gz`, default V2 + rounded full Parquet output was 70,647,913 bytes versus 125,811,352 bytes for V1 + exact, a 43.8% reduction
+- `spectrum_data.parquet` contributed 98.8% of that reduction; size is the acceptance priority and runtime measurements are diagnostic only
+- final conda-base verification passed all 48 tests; schema-v2 and pre-0.2.1 schema-v3 data remain readable, and the historical v2 fixture SHA-256 is unchanged
+
+## 2026-07-28 11:40 Asia/Shanghai
+
+- prepared the tested Parquet V2 and rounded-intensity implementation for the `v0.2.1` GitHub release
+- confirmed that MGF Parquet keeps the v0.2.0 logical column projection and types; 0.2.1 changes default intensity values, physical Parquet encoding, and provenance KV metadata only

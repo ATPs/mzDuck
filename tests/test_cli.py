@@ -33,6 +33,10 @@ def test_convert_help_mentions_parquet_and_mode_split(capsys):
     assert "--parquet-zip" in captured.out
     assert "--duckdb-compression" in captured.out
     assert "--parquet-compression" in captured.out
+    assert "--parquet-v2" in captured.out
+    assert "--no-parquet-v2" in captured.out
+    assert "--round-intensity" in captured.out
+    assert "--no-round-intensity" in captured.out
     assert "--issue-mode" in captured.out
 
 
@@ -46,6 +50,8 @@ def test_mzml_mgf_help_mentions_self_describing_output(capsys):
     assert "rt_seconds" in captured.out
     assert "convert --parquet" in captured.out
     assert "mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite" in captured.out
+    assert "--parquet-v2" in captured.out
+    assert "--round-intensity" in captured.out
 
 
 def test_export_mgf_help_mentions_parquet_input(capsys):
@@ -82,6 +88,7 @@ def test_cli_convert_inspect_and_export_mgf(tiny_mzml, tmp_path, capsys):
     summary = json.loads(captured.out)
     assert summary["spectrum_count"] == 2
     assert summary["peak_count"] == 5
+    assert summary["intensity_rounding"] == "half_away_from_zero"
 
     assert main(["export-mgf", str(db_path), str(mgf_path)]) == 0
     assert mgf_path.exists()
