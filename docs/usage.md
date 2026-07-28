@@ -24,19 +24,25 @@ mzduck convert input.mzML.gz -o parquet-dir \
 mzduck convert input.mzML.gz -o parquet.zip --parquet-zip --overwrite
 ```
 
-Parquet V2 encoding and intensity-array rounding are enabled by default. Both
-are explicit and independently reversible:
+Parquet V2 encoding and intensity-array rounding are enabled by default.
+Decoded m/z and intensity arrays are also stored as float32 by default. The
+policies are explicit and independently reversible:
 
 ```bash
 mzduck convert input.mzML -o exact.mzduck --no-round-intensity --overwrite
 mzduck convert input.mzML -o parquet-v1 --parquet --no-parquet-v2 --overwrite
 mzduck mzml-mgf input.mzML -o exact-v1.mgf.parquet \
   --no-round-intensity --no-parquet-v2 --overwrite
+mzduck convert input.mzML -o high-precision.mzduck \
+  --mz64 --inten64 --overwrite
 ```
 
-Rounding uses half-away-from-zero for finite intensity-array values and keeps
-the original float32/float64 dtype. Non-finite values, integer/raw arrays, and
-TIC/base-peak/precursor intensity scalars are unchanged.
+Rounding uses half-away-from-zero for finite intensity-array values before the
+selected precision conversion. `--mz32/--mz64` and `--inten32/--inten64`
+control m/z and intensity independently across spectrum, chromatogram, and
+auxiliary arrays. The defaults are `--mz32 --inten32`; raw/ASCII arrays,
+unrelated array roles, non-finite values, and TIC/base-peak/precursor scalars
+are unchanged.
 
 Content handling is explicit:
 
@@ -77,7 +83,7 @@ mzduck diff input.mzML output.mzduck
 mzduck diff left.mzduck right.mzduck --ppm 5 --atol 1e-8 --json
 ```
 
-Validation checks dense identities and ordinals, references, array/parameter unions, rounded-intensity invariants, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype; when exactly one input records the standard intensity-rounding policy, the unrounded side is normalized with that policy before intensity comparison. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
+Validation checks dense identities and ordinals, references, array/parameter unions, rounded-intensity and declared-array-precision invariants, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype; when inputs declare mzDuck rounding or m/z/intensity precision policies, the untransformed side is normalized with the declared transform before comparing those arrays. Other arrays remain exact. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
 
 ## Python API
 
@@ -90,12 +96,16 @@ convert_mzml_to_parquet(
     "parquet-dir",
     parquet_v2=True,
     round_intensity=True,
+    mz_precision=32,
+    intensity_precision=32,
 )
 convert_mzml_to_mgf_parquet(
     "input.mzML",
     "output.mgf.parquet",
     parquet_v2=False,
     round_intensity=False,
+    mz_precision=64,
+    intensity_precision=64,
 )
 
 with MzDuckFile.open("output.mzduck") as db:
@@ -146,5 +156,9 @@ mzduck export-mzml output.mzduck -o float32.mzML --32 --overwrite
 mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite
 ```
+
+`mzml-mgf` requires an explicit output path, either positionally or through
+`-o/--out`. Its single-file Parquet schema stores only second-based
+`rt_seconds`; redundant `rt` and `rt_unit` columns are not written.
 
 Full v3 mzML export preserves mixed representation/polarity, nested scan and precursor structures, chromatograms, typed auxiliary arrays, and raw encoded payload fallbacks. Exported XML is semantically equivalent rather than byte-identical.

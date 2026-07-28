@@ -70,6 +70,8 @@ class MzDuckFile:
         chromatograms_only=False,
         issue_mode="warn",
         round_intensity=True,
+        mz_precision=32,
+        intensity_precision=32,
     ) -> "MzDuckFile":
         output = convert_mzml_to_mzduck(
             mzml_path,
@@ -94,6 +96,8 @@ class MzDuckFile:
             chromatograms_only=chromatograms_only,
             issue_mode=issue_mode,
             round_intensity=round_intensity,
+            mz_precision=mz_precision,
+            intensity_precision=intensity_precision,
         )
         return cls.open(output, read_only=False)
 
@@ -1115,6 +1119,8 @@ def inspect_v3(handle):
         "unresolved_error_count": int(meta.get("unresolved_error_count") or 0),
         "warning_count": int(meta.get("warning_count") or 0), "rt_unit": "second",
         "intensity_rounding": meta.get("intensity_rounding") or "none",
+        "mz_array_precision": meta.get("mz_array_precision") or "source",
+        "intensity_array_precision": meta.get("intensity_array_precision") or "source",
         "parquet_version": parquet_version,
         "tables": tables, "file_size": file_size,
     }

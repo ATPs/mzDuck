@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from mzduck import __version__
 from mzduck.cli import main
 
 
@@ -33,7 +34,7 @@ def test_cli_version(capsys):
         main(["--version"])
 
     assert exc.value.code == 0
-    assert capsys.readouterr().out == "mzduck 0.2.1\n"
+    assert capsys.readouterr().out == f"mzduck {__version__}\n"
 
 
 def test_convert_help_mentions_parquet_and_mode_split(capsys):
@@ -50,6 +51,10 @@ def test_convert_help_mentions_parquet_and_mode_split(capsys):
     assert "--no-parquet-v2" in captured.out
     assert "--round-intensity" in captured.out
     assert "--no-round-intensity" in captured.out
+    assert "--mz32" in captured.out
+    assert "--mz64" in captured.out
+    assert "--inten32" in captured.out
+    assert "--inten64" in captured.out
     assert "--issue-mode" in captured.out
 
 
@@ -61,10 +66,29 @@ def test_mzml_mgf_help_mentions_self_describing_output(capsys):
     captured = capsys.readouterr()
     assert "self-describing" in captured.out
     assert "rt_seconds" in captured.out
+    assert "rt_unit" not in captured.out
+    assert "no default output path is inferred" in captured.out
     assert "convert --parquet" in captured.out
     assert "mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite" in captured.out
     assert "--parquet-v2" in captured.out
     assert "--round-intensity" in captured.out
+    assert "--mz32" in captured.out
+    assert "--inten64" in captured.out
+
+
+def test_cli_convert_rejects_conflicting_array_precision_flags(tiny_mzml, tmp_path):
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "convert",
+                str(tiny_mzml),
+                "-o",
+                str(tmp_path / "conflict.mzduck"),
+                "--mz32",
+                "--mz64",
+            ]
+        )
+    assert exc.value.code == 2
 
 
 def test_export_mgf_help_mentions_parquet_input(capsys):

@@ -117,7 +117,7 @@ Defaults:
   --index-scan creates `idx_mgf_scan_number` on `mgf(scan_number)` so exact
   scan lookups stay fast.
   mzml-mgf writes a single self-describing parquet file that includes the MGF
-  payload plus derived `title`, `rt_unit`, and `rt_seconds`. In that parquet,
+  payload plus derived `title` and second-based `rt_seconds`. In that parquet,
   `title` stores the file-name title source, and export-mgf reconstructs the
   full per-spectrum TITLE from title + scan_number + charge.
   mzDuck stores peak arrays in the source dtype where possible.
@@ -166,9 +166,10 @@ Profiles and fidelity:
 
 Storage defaults:
   DuckDB output uses automatic compression. Parquet output uses Zstd level 6
-  and Parquet V2 encodings. Finite floating intensity-array values are rounded
-  half away from zero while retaining float32/float64 dtype. Use
-  --no-parquet-v2 or --no-round-intensity when those policies are unwanted.
+  and Parquet V2 encodings. Decoded m/z and intensity arrays default to
+  float32; use --mz64 and/or --inten64 to retain 64-bit floating storage.
+  Finite intensity values are rounded half away from zero before conversion.
+  Use --no-parquet-v2 or --no-round-intensity when those policies are unwanted.
   TIC, base-peak intensity, precursor intensity, and other scalar metadata are
   not rounded.
 
@@ -184,6 +185,7 @@ Exit status:
 
 Examples:
   mzduck convert input.mzML -o output.mzduck --overwrite
+  mzduck convert input.mzML -o output.64.mzduck --mz64 --inten64 --overwrite
   mzduck convert input.mzML -o exact.mzduck --no-round-intensity --overwrite
   mzduck convert input.mzML -o mgf-only.mzduck --ms2-mgf-only --overwrite
   mzduck validate output.mzduck --json
@@ -282,8 +284,9 @@ Container modes:
         "--round-intensity",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="round finite intensity-array values half away from zero while retaining float dtype",
+        help="round finite intensity-array values half away from zero before selected dtype conversion",
     )
+    add_array_precision_arguments(convert)
     convert.add_argument(
         "--index-scan-number",
         action="store_true",
@@ -371,8 +374,10 @@ Examples:
 
 Notes:
   This command writes one parquet file, not a parquet container. The output
-  includes the physical MGF payload columns plus derived `title`, `rt_unit`,
-  and `rt_seconds`. The `title` column stores the file-name title source only;
+  includes the physical MGF payload columns plus derived `title` and
+  second-based `rt_seconds`. Specify the output path with the positional
+  argument or -o/--out; no default output path is inferred. The `title` column
+  stores the file-name title source only;
   export-mgf reconstructs the full per-spectrum TITLE from title,
   scan_number, and charge, so no separate run_metadata file is needed.
   `mzduck convert --parquet` still writes physical relations as-is.
@@ -414,8 +419,9 @@ Notes:
         "--round-intensity",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="round finite intensity-array values half away from zero while retaining float dtype",
+        help="round finite intensity-array values half away from zero before selected dtype conversion",
     )
+    add_array_precision_arguments(mzml_mgf)
     mzml_mgf.add_argument(
         "--start-scan",
         type=int,
@@ -530,6 +536,42 @@ def add_precision_arguments(parser):
     group.add_argument("--inten64", action="store_true", help="write intensity arrays as 64-bit floats")
 
 
+def add_array_precision_arguments(parser):
+    group = parser.add_argument_group("stored m/z and intensity array precision")
+    mz = group.add_mutually_exclusive_group()
+    mz.add_argument(
+        "--mz32",
+        dest="mz_precision",
+        action="store_const",
+        const=32,
+        default=32,
+        help="store decoded m/z arrays as 32-bit floats",
+    )
+    mz.add_argument(
+        "--mz64",
+        dest="mz_precision",
+        action="store_const",
+        const=64,
+        help="store decoded m/z arrays as 64-bit floats",
+    )
+    intensity = group.add_mutually_exclusive_group()
+    intensity.add_argument(
+        "--inten32",
+        dest="intensity_precision",
+        action="store_const",
+        const=32,
+        default=32,
+        help="store decoded intensity arrays as 32-bit floats",
+    )
+    intensity.add_argument(
+        "--inten64",
+        dest="intensity_precision",
+        action="store_const",
+        const=64,
+        help="store decoded intensity arrays as 64-bit floats",
+    )
+
+
 def resolve_output(args, positional_name, parser):
     positional = getattr(args, positional_name)
     option = getattr(args, "out", None)
@@ -597,6 +639,8 @@ def main(argv=None):
                     parquet_compression_level=args.parquet_compression_level,
                     parquet_v2=args.parquet_v2,
                     round_intensity=args.round_intensity,
+                    mz_precision=args.mz_precision,
+                    intensity_precision=args.intensity_precision,
                     index=args.index,
                     index_scan=args.index_scan,
                     index_scan_number=args.index_scan_number,
@@ -638,6 +682,8 @@ def main(argv=None):
                     chromatograms_only=args.chromatograms_only,
                     issue_mode=args.issue_mode,
                     round_intensity=args.round_intensity,
+                    mz_precision=args.mz_precision,
+                    intensity_precision=args.intensity_precision,
                 )
                 unresolved = int(handle.metadata().get("unresolved_error_count") or 0)
                 print_import_issues(handle)
@@ -661,6 +707,8 @@ def main(argv=None):
                 compression_level=args.parquet_compression_level,
                 parquet_v2=args.parquet_v2,
                 round_intensity=args.round_intensity,
+                mz_precision=args.mz_precision,
+                intensity_precision=args.intensity_precision,
                 start_scan=args.start_scan,
                 end_scan=args.end_scan,
                 _return_issue_count=True,

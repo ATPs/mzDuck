@@ -36,6 +36,7 @@ def binary_array(values, dtype, type_accession, type_name, *, unit=None):
         np.dtype("<f4"): ("MS:1000521", "32-bit float"),
         np.dtype("<f8"): ("MS:1000523", "64-bit float"),
         np.dtype("<i4"): ("MS:1000519", "32-bit integer"),
+        np.dtype("<i8"): ("MS:1000522", "64-bit integer"),
     }[np.dtype(dtype)]
     cv(element, dtype_accession, dtype_name)
     cv(element, "MS:1000576", "no compression")
@@ -152,6 +153,33 @@ def fractional_intensity_mzml(tiny_mzml, tmp_path):
     return output
 
 
+def precision_policy_mzml(tiny_mzml, tmp_path):
+    path = rich_mzml(tiny_mzml, tmp_path)
+    tree = etree.parse(str(path))
+
+    def replace_primary(parent, accession, values, dtype, name):
+        old = next(
+            item
+            for item in parent.findall(Q("binaryDataArray"))
+            if item.find(f"{Q('cvParam')}[@accession='{accession}']") is not None
+        )
+        parent.replace(old, binary_array(values, dtype, accession, name))
+
+    first_arrays = tree.findall(f".//{Q('spectrum')}")[0].find(Q("binaryDataArrayList"))
+    replace_primary(first_arrays, "MS:1000514", [100.125, 150.5, 200.25], "<f8", "m/z array")
+    replace_primary(first_arrays, "MS:1000515", [10, 50, 25], "<i4", "intensity array")
+    first_arrays.append(binary_array([101, 151, 201], "<i8", "MS:1000514", "m/z array"))
+    first_arrays.append(binary_array([1.5, 2.5, np.nan], "<f8", "MS:1000515", "intensity array"))
+    first_arrays.set("count", str(len(first_arrays)))
+
+    chrom_arrays = tree.find(f".//{Q('chromatogram')}/{Q('binaryDataArrayList')}")
+    replace_primary(chrom_arrays, "MS:1000515", [10.4, 20.5, np.inf], "<f8", "intensity array")
+
+    output = tmp_path / "precision-policy.mzML"
+    tree.write(str(output), encoding="UTF-8", xml_declaration=True)
+    return output
+
+
 def test_mixed_profile_structures_auxiliary_arrays_and_chromatogram(tiny_mzml, tmp_path):
     source = rich_mzml(tiny_mzml, tmp_path)
     output = tmp_path / "rich.mzduck"
@@ -199,7 +227,7 @@ def test_round_intensity_defaults_preserve_float_dtype_and_diff_semantics(tiny_m
         assert rounded.metadata()["intensity_rounding"] == "half_away_from_zero"
         assert "rounded_intensity" in json.loads(rounded.metadata()["mzduck_manifest"])["features"]
         assert intensities[0]["data"].dtype == np.dtype("float32")
-        assert intensities[1]["data"].dtype == np.dtype("float64")
+        assert intensities[1]["data"].dtype == np.dtype("float32")
         np.testing.assert_array_equal(intensities[0]["data"], [0.0, 1.0, 2.0])
         np.testing.assert_array_equal(intensities[1]["data"], [3.0, -2.0, np.nan])
         np.testing.assert_array_equal(
@@ -230,6 +258,80 @@ def test_round_intensity_defaults_preserve_float_dtype_and_diff_semantics(tiny_m
     assert not validation.valid
     assert any(issue.code == "rounded_intensity_fractional" for issue in validation.issues)
     assert not diff_paths(source, rounded_path).equal
+
+
+def test_array_precision_converts_all_numeric_mz_and_intensity_arrays(tiny_mzml, tmp_path):
+    source = precision_policy_mzml(tiny_mzml, tmp_path)
+    default_path = tmp_path / "default-f32.mzduck"
+    f64_path = tmp_path / "all-f64.mzduck"
+
+    with MzDuckFile.from_mzml(source, default_path, compute_sha256=False) as db:
+        assert db.metadata()["mz_array_precision"] == "float32"
+        assert db.metadata()["intensity_array_precision"] == "float32"
+        assert db.inspect()["mz_array_precision"] == "float32"
+        assert db.inspect()["intensity_array_precision"] == "float32"
+        records = [db.get_spectrum_by_index(0), db.get_chromatogram_by_id("TIC")]
+        converted = [
+            array
+            for record in records
+            for array in record["arrays"]
+            if array["role"] in {"mz", "intensity"}
+        ]
+        assert {array["dtype"] for array in converted} == {"f32"}
+        assert next(array for array in records[0]["arrays"] if array["dtype"] == "ascii")["data"] == b"a\x00b\x00"
+        source_dtypes = {
+            row[0]
+            for row in db.conn.execute(
+                "SELECT DISTINCT source_dtype_accession FROM array_definitions "
+                "WHERE role IN ('mz', 'intensity')"
+            ).fetchall()
+        }
+        assert {"MS:1000519", "MS:1000522", "MS:1000523"} <= source_dtypes
+    assert validate_path(default_path).valid
+    assert diff_paths(source, default_path).equal
+
+    with MzDuckFile.from_mzml(
+        source, f64_path, compute_sha256=False, mz_precision=64, intensity_precision=64
+    ) as db:
+        assert db.metadata()["mz_array_precision"] == "float64"
+        assert db.metadata()["intensity_array_precision"] == "float64"
+        records = [db.get_spectrum_by_index(0), db.get_chromatogram_by_id("TIC")]
+        assert {
+            array["dtype"]
+            for record in records
+            for array in record["arrays"]
+            if array["role"] in {"mz", "intensity"}
+        } == {"f64"}
+        exported = tmp_path / "all-f64.mzML"
+        db.to_mzml(exported)
+    assert 'name="64-bit float"' in exported.read_text()
+    assert validate_path(f64_path).valid
+    assert diff_paths(source, f64_path).equal
+
+    with duckdb.connect(str(default_path)) as conn:
+        conn.execute(
+            "UPDATE array_definitions SET physical_dtype='f64' "
+            "WHERE role='mz' AND physical_dtype='f32'"
+        )
+    report = validate_path(default_path)
+    assert not report.valid
+    assert any(issue.code == "array_precision_dtype" for issue in report.issues)
+
+    payload_path = tmp_path / "wrong-payload.mzduck"
+    with MzDuckFile.from_mzml(source, payload_path, compute_sha256=False):
+        pass
+    with duckdb.connect(str(payload_path)) as conn:
+        values = conn.execute("SELECT mz_f32 FROM spectrum_data WHERE spectrum_index=0").fetchone()[0]
+        conn.execute(
+            "UPDATE spectrum_data SET mz_f32=NULL, mz_f64=? WHERE spectrum_index=0",
+            [[float(value) for value in values]],
+        )
+    report = validate_path(payload_path)
+    assert not report.valid
+    assert any(issue.code == "array_precision_payload" for issue in report.issues)
+
+    with pytest.raises(ValueError, match="m/z precision must be 32 or 64"):
+        MzDuckFile.from_mzml(source, tmp_path / "invalid.mzduck", mz_precision=16)
 
 
 def test_raw_blob_fallback_warn_strict_export_and_validation(tiny_mzml, tmp_path):

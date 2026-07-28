@@ -108,6 +108,7 @@ def validate_v3(handle, report):
     if profile == "mgf-compact":
         validate_compact(conn, report)
         validate_rounded_intensity(handle, report)
+        validate_array_precision(handle, report)
         return
     validate_dense_index(conn, "spectra", "spectrum_index", report)
     validate_dense_index(conn, "chromatograms", "chromatogram_index", report)
@@ -116,6 +117,7 @@ def validate_v3(handle, report):
     validate_references(conn, report)
     validate_arrays(conn, report)
     validate_rounded_intensity(handle, report)
+    validate_array_precision(handle, report)
     validate_params(conn, report)
     validate_manifest_relations(handle, report)
 
@@ -162,6 +164,83 @@ def validate_rounded_intensity(handle, report):
             "rounded_intensity_fractional",
             f"{count} finite intensity values are fractional despite the recorded half-away-from-zero policy",
         )
+
+
+def validate_array_precision(handle, report):
+    metadata = handle.metadata()
+    declared = {
+        "mz": metadata.get("mz_array_precision"),
+        "intensity": metadata.get("intensity_array_precision"),
+    }
+    expected = {role: {"float32": "f32", "float64": "f64"}.get(value) for role, value in declared.items()}
+    if not any(expected.values()):
+        return
+    conn = handle.conn
+    if table_exists(conn, "array_definitions"):
+        for role, dtype in expected.items():
+            if not dtype:
+                continue
+            count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM array_definitions "
+                    "WHERE role=? AND physical_dtype NOT IN (?, 'raw', 'ascii')",
+                    [role, dtype],
+                ).fetchone()[0]
+            )
+            if count:
+                report.add(
+                    "error",
+                    "array_precision_dtype",
+                    f"{count} {role} array definitions do not use declared {declared[role]} precision",
+                )
+        payload_checks = [
+            ("spectrum_data", "mz", "mz"),
+            ("spectrum_data", "intensity", "intensity"),
+            ("chromatogram_data", "intensity", "intensity"),
+        ]
+        for table, role, prefix in payload_checks:
+            dtype = expected.get(role)
+            if not dtype or not table_exists(conn, table):
+                continue
+            forbidden = [f"{prefix}_{name} IS NOT NULL" for name in {"f32", "f64", "i32", "i64"} - {dtype}]
+            count = int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {' OR '.join(forbidden)}").fetchone()[0])
+            if count:
+                report.add(
+                    "error",
+                    "array_precision_payload",
+                    f"{count} {role} payload rows do not use declared {declared[role]} precision",
+                )
+        if table_exists(conn, "auxiliary_arrays"):
+            for role, dtype in expected.items():
+                if not dtype:
+                    continue
+                forbidden = [f"x.values_{name} IS NOT NULL" for name in {"f32", "f64", "i32", "i64"} - {dtype}]
+                count = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM auxiliary_arrays x "
+                        "JOIN array_definitions d USING (definition_id) "
+                        f"WHERE d.role=? AND ({' OR '.join(forbidden)})",
+                        [role],
+                    ).fetchone()[0]
+                )
+                if count:
+                    report.add(
+                        "error",
+                        "array_precision_payload",
+                        f"{count} auxiliary {role} payloads do not use declared {declared[role]} precision",
+                    )
+    if table_exists(conn, "mgf") and not table_exists(conn, "spectrum_data"):
+        for role, dtype in expected.items():
+            if not dtype:
+                continue
+            other = "f64" if dtype == "f32" else "f32"
+            count = int(conn.execute(f"SELECT COUNT(*) FROM mgf WHERE {role}_{other} IS NOT NULL").fetchone()[0])
+            if count:
+                report.add(
+                    "error",
+                    "array_precision_payload",
+                    f"{count} compact {role} payloads do not use declared {declared[role]} precision",
+                )
 
 
 def validate_stored_issues(conn, report):

@@ -52,6 +52,7 @@ DTYPES = {
     "MS:1000522": ("i64", np.dtype("<i8")),
     "MS:1001479": ("ascii", None),
 }
+FLOAT_DTYPE_CODES = {32: ("f32", np.dtype("<f4")), 64: ("f64", np.dtype("<f8"))}
 COMPRESSIONS = {
     "MS:1000576": "no compression",
     "MS:1000574": "zlib compression",
@@ -130,6 +131,23 @@ def as_float(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def normalize_array_precision(value, label):
+    """Return a supported floating-point array precision."""
+    try:
+        precision = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} precision must be 32 or 64, got {value!r}") from exc
+    if precision not in FLOAT_DTYPE_CODES:
+        raise ValueError(f"{label} precision must be 32 or 64, got {value!r}")
+    return precision
+
+
+def precision_name(precision):
+    if precision is None:
+        return "source"
+    return f"float{normalize_array_precision(precision, 'array')}"
 
 
 def direct_params(element):
@@ -363,6 +381,9 @@ def convert_mzml_to_mzduck_v3(
     no_chromatograms=False,
     chromatograms_only=False,
     round_intensity=True,
+    mz_precision=32,
+    intensity_precision=32,
+    _preserve_array_precision=False,
     mgf_title_source=None,
 ) -> ConversionResult:
     source = Path(mzml_path)
@@ -376,6 +397,8 @@ def convert_mzml_to_mzduck_v3(
         start_index=start_index, end_index=end_index,
         no_chromatograms=no_chromatograms, chromatograms_only=chromatograms_only,
         round_intensity=bool(round_intensity),
+        mz_precision=None if _preserve_array_precision else normalize_array_precision(mz_precision, "m/z"),
+        intensity_precision=None if _preserve_array_precision else normalize_array_precision(intensity_precision, "intensity"),
     )
     staging = output.with_name(f".{output.name}.v3-staging.{uuid.uuid4().hex}.duckdb")
     compact = output.with_name(f".{output.name}.v3-compact.{uuid.uuid4().hex}.duckdb")
@@ -530,6 +553,8 @@ def build_initial_metadata(source, output, compute_sha256, options, compression,
             "rt_unit": "second",
             "ion_injection_time_unit": "millisecond",
             "intensity_rounding": "half_away_from_zero" if options["round_intensity"] else "none",
+            "mz_array_precision": precision_name(options["mz_precision"]),
+            "intensity_array_precision": precision_name(options["intensity_precision"]),
             "mgf_title_source": mgf_title_source or output.stem,
             "source_compression": source_compression_for_path(source),
             "import_options": json.dumps(options, sort_keys=True, separators=(",", ":")),
@@ -900,6 +925,13 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state):
             )
         if role == "intensity" and physical_dtype in {"f32", "f64"} and state.options["round_intensity"]:
             data = round_intensity_half_away_from_zero(data)
+        if (
+            role in {"mz", "intensity"}
+            and physical_dtype in {"f32", "f64", "i32", "i64"}
+            and state.options[f"{role}_precision"] is not None
+        ):
+            precision = state.options[f"{role}_precision"]
+            physical_dtype, data = convert_array_precision(data, precision)
         definition = {
             "context": context, "role": role,
             "accession": type_param.get("accession") if type_param else None,
@@ -930,6 +962,12 @@ def round_intensity_half_away_from_zero(values):
     finite_values = result[finite]
     result[finite] = np.copysign(np.floor(np.abs(finite_values) + 0.5), finite_values)
     return result
+
+
+def convert_array_precision(values, precision):
+    """Convert one decoded m/z or intensity array to the requested float dtype."""
+    physical_dtype, numpy_dtype = FLOAT_DTYPE_CODES[normalize_array_precision(precision, "array")]
+    return physical_dtype, np.asarray(values, dtype=numpy_dtype)
 
 
 def choose_primary_arrays(arrays, roles):
@@ -1183,7 +1221,12 @@ def finalize_metadata(conn, state, issues, metadata, profile):
         "writer": {"name": "mzduck", "version": __version__},
         "container": {"kind": "duckdb", "profile": profile},
         "features": feature_list(conn, state, profile),
-        "normalization": {"time_unit": "second", "ion_injection_time_unit": "millisecond"},
+        "normalization": {
+            "time_unit": "second",
+            "ion_injection_time_unit": "millisecond",
+            "mz_array_precision": precision_name(state.options["mz_precision"]),
+            "intensity_array_precision": precision_name(state.options["intensity_precision"]),
+        },
         "source": {
             "filename": metadata.get("source_filename"), "size_bytes": as_int(metadata.get("source_size_bytes")),
             "sha256": metadata.get("source_sha256"), "compression": metadata.get("source_compression"),
@@ -1196,6 +1239,12 @@ def finalize_metadata(conn, state, issues, metadata, profile):
 
 def feature_list(conn, state, profile):
     features = [profile]
+    features.extend(
+        [
+            f"mz_{precision_name(state.options['mz_precision'])}",
+            f"intensity_{precision_name(state.options['intensity_precision'])}",
+        ]
+    )
     if state.options["round_intensity"]:
         features.append("rounded_intensity")
     if state.included_spectra:

@@ -118,6 +118,13 @@ def diff_paths(left, right, *, ppm=None, atol=None, rtol=None, max_issues=100):
             else:
                 left_spectra = round_entity_intensities(left_spectra)
                 left_chromatograms = round_entity_intensities(left_chromatograms)
+        mz_precision = comparison_precision(left_handle, right_handle, "mz")
+        intensity_precision = comparison_precision(left_handle, right_handle, "intensity")
+        if mz_precision or intensity_precision:
+            left_spectra = cast_entity_arrays(left_spectra, mz_precision, intensity_precision)
+            right_spectra = cast_entity_arrays(right_spectra, mz_precision, intensity_precision)
+            left_chromatograms = cast_entity_arrays(left_chromatograms, mz_precision, intensity_precision)
+            right_chromatograms = cast_entity_arrays(right_chromatograms, mz_precision, intensity_precision)
         compare_entities(
             left_spectra,
             right_spectra,
@@ -154,6 +161,7 @@ class ComparableInput:
                 converted,
                 compute_sha256=False,
                 round_intensity=False,
+                _preserve_array_precision=True,
             )
             self.handle = MzDuckFile.open(converted, read_only=True)
         else:
@@ -187,6 +195,42 @@ def is_mzml(path):
 
 def has_rounded_intensity(handle):
     return handle.metadata().get("intensity_rounding") == "half_away_from_zero"
+
+
+def declared_array_precision(handle, role):
+    value = handle.metadata().get(f"{role}_array_precision")
+    return {"float32": 32, "float64": 64}.get(value)
+
+
+def comparison_precision(left, right, role):
+    values = {declared_array_precision(left, role), declared_array_precision(right, role)} - {None}
+    if 32 in values:
+        return 32
+    if 64 in values:
+        return 64
+    return None
+
+
+def cast_entity_arrays(entities, mz_precision, intensity_precision):
+    precisions = {"mz": mz_precision, "intensity": intensity_precision}
+    converted = []
+    for entity in entities:
+        entity = dict(entity)
+        arrays = []
+        for array in entity.get("arrays", []):
+            array = dict(array)
+            precision = precisions.get(array.get("role"))
+            if precision and array.get("dtype") in {"f32", "f64", "i32", "i64"}:
+                array["data"] = np.asarray(
+                    array["data"], dtype=np.float32 if precision == 32 else np.float64
+                )
+                array["dtype"] = "f32" if precision == 32 else "f64"
+                array["source_dtype_accession"] = "MS:1000521" if precision == 32 else "MS:1000523"
+                array["source_dtype_name"] = "32-bit float" if precision == 32 else "64-bit float"
+            arrays.append(array)
+        entity["arrays"] = arrays
+        converted.append(entity)
+    return converted
 
 
 def round_entity_intensities(entities):

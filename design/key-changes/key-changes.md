@@ -134,3 +134,18 @@ This is the single rolling key-change log for the repository. Append new dated s
 - expanded top-level `mzduck --help` with workflows, command descriptions, profiles, storage defaults, compatibility rules, exit statuses, and examples
 - retained complete option listings and command-specific examples under `mzduck COMMAND --help`
 - final conda-base verification passed all 49 tests; the installed CLI reports `mzduck 0.2.1`
+
+## 2026-07-28 17:46 Asia/Shanghai
+
+- package 0.2.3 defaults decoded numeric m/z and intensity arrays to float32 physical storage, independently selectable as float32/float64 through `--mz32/--mz64` and `--inten32/--inten64`
+- the policy covers spectrum, chromatogram, and auxiliary arrays, preserves source dtype provenance, and leaves raw/ASCII arrays plus scalar metadata unchanged
+- MGF Parquet now exposes real `FLOAT[]`/`DOUBLE[]` peak-array types and records selected dtypes in KV metadata; inspect, validation, and semantic diff recognize the policy
+- on full PRIDE `PXD010154/1556259.mzML.gz` with Parquet V2 and intensity rounding, normalized/MGF Parquet sizes were 70,648,067/53,726,803 bytes for float32/float32 and 73,684,818/55,624,751 bytes for float64/float64; output size remains the primary acceptance criterion
+- final conda-base regression: 53 passed (19 existing warnings); the retained v2 fixture SHA-256 is unchanged and the v0.2.0 schema-v3 fixture remains valid
+
+## 2026-07-28 18:33 Asia/Shanghai
+
+- `mzduck mzml-mgf` single-file Parquet now omits redundant `rt` and `rt_unit`; `rt_seconds` is the sole retention-time column, while `source_index` remains
+- the output path remains mandatory and explicit; help and documentation now state that no default output path is inferred
+- `export-mgf` continues to reconstruct `RTINSECONDS` from `rt_seconds`
+- conda-base regression passed all 53 tests; generated files have the exact nine-column schema and round-trip to MGF with `RTINSECONDS`

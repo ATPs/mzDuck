@@ -103,6 +103,10 @@ handle = from_mzml(
     compute_sha256=False,
     # Set round_intensity=False when exact fractional intensities are required.
     round_intensity=True,
+    # Decoded m/z and intensity arrays default to float32; set either to 64
+    # only when the downstream consumer requires float64 storage.
+    mz_precision=32,
+    intensity_precision=32,
 )
 
 try:
@@ -231,7 +235,9 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 | `--parquet-compression {zstd,uncompressed}` | Parquet compression policy. Default: `zstd`. |
 | `--parquet-compression-level` | Parquet Zstandard level. Default: `6`. |
 | `--parquet-v2`, `--no-parquet-v2` | Enable or disable Parquet V2 encodings for Parquet output. Default: enabled. |
-| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero rounding of finite intensity-array values while retaining float dtype. Default: enabled. |
+| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero rounding of finite intensity-array values before selected dtype conversion. Default: enabled. |
+| `--mz32`, `--mz64` | Store all decoded m/z arrays as float32 or float64. Default: `--mz32`. |
+| `--inten32`, `--inten64` | Store all decoded intensity arrays as float32 or float64. Default: `--inten32`. |
 | `--index {spectrum,scan,id}` | Create an index; repeat for multiple targets. |
 | `--issue-mode {warn,strict,repair}` | Select content-error handling. Default: `warn`. |
 | `--index-scan` | Create the scan-number index. |
@@ -257,6 +263,7 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 - `--start-scan` cannot be greater than `--end-scan`.
 - In the full profile, `mgf` is a derived compatibility view over normalized v3 relations.
 - Intensity rounding changes arrays only. TIC, base-peak intensity, precursor intensity, and other scalar metadata retain their source values.
+- m/z and intensity precision applies to spectrum, chromatogram, and auxiliary arrays. Raw/ASCII arrays and unrelated array roles are retained unchanged.
 
 ### `mzduck mzml-mgf`
 
@@ -271,22 +278,25 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 | Parameter | Meaning |
 | --- | --- |
 | `input.mzML[.gz]` | Input mzML file. |
-| `output.mgf.parquet` | Positional output path. Use this or `-o/--out`. |
-| `-o, --out` | Named output path. Use this or the positional output path. |
+| `output.mgf.parquet` | Required positional output path. Use this or `-o/--out`; no default path is inferred. |
+| `-o, --out` | Required named output path. Use this or the positional output path; the supplied path is used as-is. |
 | `--overwrite` | Replace an existing output file. |
 | `--batch-size` | Number of spectra inserted per batch. Default: `5000`. |
 | `--parquet-compression {zstd,uncompressed}` | Compression policy for the Parquet file. Default: `zstd`. |
 | `--parquet-compression-level` | Requested Zstandard compression level. Default: `6`. |
 | `--parquet-v2`, `--no-parquet-v2` | Enable or disable Parquet V2 encodings. Default: enabled. |
-| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero intensity-array rounding while retaining float dtype. Default: enabled. |
+| `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero intensity-array rounding before selected dtype conversion. Default: enabled. |
+| `--mz32`, `--mz64` | Write `mz_array` as `FLOAT[]` or `DOUBLE[]`. Default: `--mz32`. |
+| `--inten32`, `--inten64` | Write `intensity_array` as `FLOAT[]` or `DOUBLE[]`. Default: `--inten32`. |
 | `--start-scan` | Inclusive lower `scan_number` bound. |
 | `--end-scan` | Inclusive upper `scan_number` bound. |
 
 #### Notes
 
 - This command writes one Parquet file, not a Parquet container.
-- The output includes the MGF payload plus `title`, `rt_unit`, and `rt_seconds`.
+- The output contains nine columns: `scan_number`, `source_index`, precursor fields, `title`, second-based `rt_seconds`, and the m/z/intensity arrays. It does not include `rt` or `rt_unit`.
 - The stored `title` column contains only the file-name title source; `export-mgf` reconstructs the full per-spectrum `TITLE` from `title + scan_number + charge`.
+- Default 0.2.3 MGF Parquet files use `FLOAT[]` for both peak-array columns. Readers that require `DOUBLE[]` should use `--mz64 --inten64`.
 
 ### `mzduck export-mgf`
 

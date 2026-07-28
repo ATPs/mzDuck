@@ -218,6 +218,8 @@ def convert_mzml_to_mzduck(
     chromatograms_only=False,
     issue_mode="warn",
     round_intensity=True,
+    mz_precision=32,
+    intensity_precision=32,
 ):
     """Convert one mzML run into a schema-v3 mzDuck database."""
     indexes = list(index or ())
@@ -244,6 +246,8 @@ def convert_mzml_to_mzduck(
         chromatograms_only=chromatograms_only,
         issue_mode=issue_mode,
         round_intensity=round_intensity,
+        mz_precision=mz_precision,
+        intensity_precision=intensity_precision,
     )
     return result.path
 
@@ -598,6 +602,8 @@ def convert_mzml_to_parquet(
     parquet_compression_level=6,
     parquet_v2=True,
     round_intensity=True,
+    mz_precision=32,
+    intensity_precision=32,
     index=(),
     index_scan=False,
     index_scan_number=False,
@@ -627,6 +633,8 @@ def convert_mzml_to_parquet(
         parquet_compression_level=parquet_compression_level,
         parquet_v2=parquet_v2,
         round_intensity=round_intensity,
+        mz_precision=mz_precision,
+        intensity_precision=intensity_precision,
         compute_sha256=compute_sha256,
         indexes=indexes,
         issue_mode=issue_mode,
@@ -720,6 +728,8 @@ def convert_mzml_to_mgf_parquet(
     compression_level=6,
     parquet_v2=True,
     round_intensity=True,
+    mz_precision=32,
+    intensity_precision=32,
     start_scan=None,
     end_scan=None,
     _return_issue_count=False,
@@ -754,6 +764,8 @@ def convert_mzml_to_mgf_parquet(
                 compute_sha256=False,
                 ms2_mgf_only=True,
                 round_intensity=round_intensity,
+                mz_precision=mz_precision,
+                intensity_precision=intensity_precision,
                 start_scan=start_scan,
                 end_scan=end_scan,
             )
@@ -788,6 +800,8 @@ def convert_mzml_to_mgf_parquet(
                 kv_metadata={
                     "mzduck_parquet_version": "v2" if parquet_v2 else "v1",
                     "mzduck_round_intensity": str(bool(round_intensity)).lower(),
+                    "mzduck_mz_dtype": f"float{int(mz_precision)}",
+                    "mzduck_intensity_dtype": f"float{int(intensity_precision)}",
                 },
             )
         finally:
@@ -1041,19 +1055,21 @@ def copy_query_to_parquet(
 def mgf_parquet_projection_query(metadata: dict[str, str]) -> str:
     title_source = metadata.get("mgf_title_source") or "mzduck"
     if metadata.get("schema_version") == "3":
+        mz_precision = metadata.get("mz_array_precision")
+        intensity_precision = metadata.get("intensity_array_precision")
+        mz_array = mgf_parquet_array_expression("mz", mz_precision)
+        intensity_array = mgf_parquet_array_expression("intensity", intensity_precision)
         return f"""
             SELECT
                 scan_number,
                 source_index,
-                CAST(rt_seconds / 60.0 AS DOUBLE) AS rt,
                 precursor_mz,
                 precursor_intensity,
                 precursor_charge,
                 '{duckdb_sql_string(title_source)}' AS title,
-                'minute' AS rt_unit,
                 CAST(rt_seconds AS DOUBLE) AS rt_seconds,
-                COALESCE(mz_f32, mz_f64) AS mz_array,
-                COALESCE(intensity_f32, intensity_f64) AS intensity_array
+                {mz_array} AS mz_array,
+                {intensity_array} AS intensity_array
             FROM mgf
             ORDER BY spectrum_index
         """
@@ -1063,18 +1079,25 @@ def mgf_parquet_projection_query(metadata: dict[str, str]) -> str:
         SELECT
             scan_number,
             source_index,
-            rt,
             precursor_mz,
             precursor_intensity,
             precursor_charge,
             '{duckdb_sql_string(title_source)}' AS title,
-            '{duckdb_sql_string(rt_unit)}' AS rt_unit,
             {rt_seconds_expr} AS rt_seconds,
             mz_array,
             intensity_array
         FROM mgf
         ORDER BY scan_number
     """
+
+
+def mgf_parquet_array_expression(prefix: str, precision: str | None):
+    value = f"COALESCE({prefix}_f32, {prefix}_f64)"
+    if precision == "float32":
+        return f"CAST({value} AS FLOAT[])"
+    if precision == "float64":
+        return f"CAST({value} AS DOUBLE[])"
+    return value
 
 
 def mgf_parquet_title_source(output: Path) -> str:

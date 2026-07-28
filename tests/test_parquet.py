@@ -7,6 +7,20 @@ import duckdb
 
 from mzduck import MzDuckFile
 from mzduck.cli import main
+from mzduck.import_mzml import convert_mzml_to_mgf_parquet
+
+
+MGF_PARQUET_COLUMNS = [
+    "scan_number",
+    "source_index",
+    "precursor_mz",
+    "precursor_intensity",
+    "precursor_charge",
+    "title",
+    "rt_seconds",
+    "mz_array",
+    "intensity_array",
+]
 
 
 def parquet_scalar(path, sql):
@@ -25,6 +39,17 @@ def parquet_columns(path):
             [str(path)],
         ).fetchall()
         return [row[0] for row in rows]
+    finally:
+        conn.close()
+
+
+def parquet_types(path):
+    conn = duckdb.connect()
+    try:
+        return {
+            row[0]: row[1]
+            for row in conn.execute("DESCRIBE SELECT * FROM read_parquet(?)", [str(path)]).fetchall()
+        }
     finally:
         conn.close()
 
@@ -81,9 +106,13 @@ def test_cli_convert_parquet_directory_omits_empty_tables(tiny_mzml, tmp_path):
     } == {2}
     manifest = json.loads((output / "mzduck_manifest.json").read_text())
     assert manifest["container"]["parquet_version"] == "v2"
+    assert manifest["normalization"]["mz_array_precision"] == "float32"
+    assert manifest["normalization"]["intensity_array_precision"] == "float32"
     with MzDuckFile.open(output) as handle:
         assert handle.inspect()["parquet_version"] == "v2"
         assert handle.inspect()["intensity_rounding"] == "half_away_from_zero"
+        assert handle.inspect()["mz_array_precision"] == "float32"
+        assert handle.inspect()["intensity_array_precision"] == "float32"
         assert handle.query("SELECT COUNT(*) FROM mgf").fetchone()[0] == 2
         mgf_output = tmp_path / "container.mgf"
         handle.to_mgf(mgf_output)
@@ -197,19 +226,7 @@ def test_cli_mzml_mgf_writes_single_self_describing_parquet(tiny_mzml, tmp_path)
     ) == 0
 
     assert output.exists()
-    assert parquet_columns(output) == [
-        "scan_number",
-        "source_index",
-        "rt",
-        "precursor_mz",
-        "precursor_intensity",
-        "precursor_charge",
-        "title",
-        "rt_unit",
-        "rt_seconds",
-        "mz_array",
-        "intensity_array",
-    ]
+    assert parquet_columns(output) == MGF_PARQUET_COLUMNS
     assert parquet_scalar(
         output,
         "SELECT COUNT(*) FROM read_parquet('{path}')",
@@ -224,17 +241,17 @@ def test_cli_mzml_mgf_writes_single_self_describing_parquet(tiny_mzml, tmp_path)
     ) == "tiny"
     assert parquet_scalar(
         output,
-        "SELECT rt_unit FROM read_parquet('{path}') LIMIT 1",
-    ) == "minute"
-    assert parquet_scalar(
-        output,
         "SELECT rt_seconds FROM read_parquet('{path}') WHERE scan_number = 1",
     ) == 90.0
     assert parquet_format_version(output) == 2
     assert parquet_kv_metadata(output) == {
+        "mzduck_intensity_dtype": "float32",
+        "mzduck_mz_dtype": "float32",
         "mzduck_parquet_version": "v2",
         "mzduck_round_intensity": "true",
     }
+    assert parquet_types(output)["mz_array"] == "FLOAT[]"
+    assert parquet_types(output)["intensity_array"] == "FLOAT[]"
 
 
 def test_cli_mzml_mgf_can_disable_parquet_v2_and_intensity_rounding(tiny_mzml, tmp_path):
@@ -254,9 +271,45 @@ def test_cli_mzml_mgf_can_disable_parquet_v2_and_intensity_rounding(tiny_mzml, t
 
     assert parquet_format_version(output) == 1
     assert parquet_kv_metadata(output) == {
+        "mzduck_intensity_dtype": "float32",
+        "mzduck_mz_dtype": "float32",
         "mzduck_parquet_version": "v1",
         "mzduck_round_intensity": "false",
     }
+
+
+def test_cli_mzml_mgf_array_precision_combinations(tiny_mzml, tmp_path):
+    cases = [
+        ([], "FLOAT[]", "FLOAT[]", "float32", "float32"),
+        (["--mz64"], "DOUBLE[]", "FLOAT[]", "float64", "float32"),
+        (["--inten64"], "FLOAT[]", "DOUBLE[]", "float32", "float64"),
+        (["--mz64", "--inten64"], "DOUBLE[]", "DOUBLE[]", "float64", "float64"),
+    ]
+    for index, (flags, mz_type, intensity_type, mz_dtype, intensity_dtype) in enumerate(cases):
+        output = tmp_path / f"precision-{index}.mgf.parquet"
+        assert main(
+            ["mzml-mgf", str(tiny_mzml), "-o", str(output), "--overwrite", *flags]
+        ) == 0
+        types = parquet_types(output)
+        assert types["mz_array"] == mz_type
+        assert types["intensity_array"] == intensity_type
+        metadata = parquet_kv_metadata(output)
+        assert metadata["mzduck_mz_dtype"] == mz_dtype
+        assert metadata["mzduck_intensity_dtype"] == intensity_dtype
+
+
+def test_python_mzml_mgf_precision_arguments(tiny_mzml, tmp_path):
+    output = tmp_path / "python-precision.mgf.parquet"
+    convert_mzml_to_mgf_parquet(
+        tiny_mzml,
+        output,
+        mz_precision=64,
+        intensity_precision=32,
+    )
+    types = parquet_types(output)
+    assert parquet_columns(output) == MGF_PARQUET_COLUMNS
+    assert types["mz_array"] == "DOUBLE[]"
+    assert types["intensity_array"] == "FLOAT[]"
 
 
 def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_path):

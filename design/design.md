@@ -2,7 +2,7 @@
 
 ## Scope and compatibility
 
-mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.1 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
+mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.3 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
 
 The CLI exposes the installed package version through `mzduck --version`.
 Top-level help documents workflows, profiles, storage defaults, compatibility,
@@ -41,12 +41,16 @@ The full DuckDB profile uses normalized relations:
 
 Supported physical payloads are `f32`, `f64`, `i32`, `i64`, ASCII bytes, and raw bytes. Array definitions are interned so accessions, names, units, source dtype, and encoding metadata are not repeated per entity.
 
-Finite values in decoded floating intensity arrays are rounded half away from
-zero by default while retaining their original f32/f64 physical dtype. The
-policy covers spectrum, chromatogram, and additional intensity arrays. It does
-not alter NaN/Inf, integer/raw/ASCII arrays, TIC, base-peak intensity, precursor
-intensity, or other scalar metadata. `round_intensity=False` and
-`--no-round-intensity` preserve the decoded values exactly.
+Finite intensity values are rounded half away from zero by default before
+precision conversion. Decoded numeric m/z and intensity arrays (f32, f64, i32,
+and i64) default to f32 physical storage; `--mz64` and `--inten64` select f64
+independently. The policy covers spectrum, chromatogram, and additional arrays
+with those roles. Raw/ASCII arrays, unrelated array roles, NaN/Inf, TIC,
+base-peak intensity, precursor intensity, and other scalar metadata are not
+altered. Source dtype provenance remains in `array_definitions`; physical dtype
+records the selected storage. `round_intensity=False` and
+`--no-round-intensity` preserve decoded intensity values before the selected
+dtype conversion.
 
 If an array cannot be decoded without guessing, mzDuck stores the bytes after base64 decoding but before decompression/interpretation. `raw_encoding_json` identifies this as `base64-decoded-encoded-bytes` and retains the compression accessions and encoded length. A raw fallback is an unresolved content error, so warn mode keeps the container but validation and CLI exit status report failure; strict mode stops at the first error. mzML export puts the stored bytes and encoding descriptors back into a binary data array without interpreting them.
 
@@ -68,6 +72,13 @@ All v3 outputs declare schema/profile/writer information and relation row counts
 
 The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only. Full Parquet containers reconstruct the derived `mgf` compatibility view in memory, so MGF export does not require a redundant physical Parquet member.
 
+`mzduck mzml-mgf` writes a separate self-describing single-file MGF Parquet
+artifact. Its required output path is explicit. It stores `scan_number`,
+`source_index`, precursor fields, a title source, second-based `rt_seconds`,
+and m/z/intensity arrays; it intentionally omits the redundant `rt` and
+`rt_unit` columns. `mzduck export-mgf` uses `rt_seconds` to write
+`RTINSECONDS`.
+
 ## Public API
 
 Canonical records are nested dictionaries containing arrays, scans, precursors, selected ions, products, parameters, and issues. Legacy flat spectrum aliases remain available for common fields and primary arrays.
@@ -79,9 +90,9 @@ Primary lookup and iteration methods are:
 
 ## Validation and semantic diff
 
-`mzduck validate` checks the schema, dense keys and ordinals, references, union payloads, array lengths, parameter unions, manifest row counts, stored unresolved issues, and Parquet checksums. Schema-v2 files are checked through the read adapter.
+`mzduck validate` checks the schema, dense keys and ordinals, references, union payloads, array lengths, parameter unions, declared array precision, manifest row counts, stored unresolved issues, and Parquet checksums. Schema-v2 files are checked through the read adapter.
 
-`mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. When exactly one side records `half_away_from_zero` intensity rounding, the other side's intensity arrays are normalized with that rule before comparison; incorrect rounded values still fail. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
+`mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. When inputs declare rounding or array precision policies, the untransformed side is normalized with the same rounding-then-precision transform for m/z/intensity arrays; incorrect transformed values still fail. Other arrays remain exact. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
 
 Both commands use exit code 0 for valid/equal, 1 for content invalid/different, and 2 for argument, I/O, or unreadable-input failures.
 
