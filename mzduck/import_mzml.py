@@ -60,6 +60,8 @@ from .schema import (
     upsert_metadata,
     validate_required_schema,
 )
+from .import_v3 import convert_mzml_to_mzduck_v3
+from .parquet_v3 import convert_mzml_to_parquet_v3
 
 ACTIVATION_MAP = {
     "beam-type collision-induced dissociation": "HCD",
@@ -198,6 +200,58 @@ def convert_mzml_to_mzduck(
     *,
     overwrite=False,
     batch_size=5000,
+    duckdb_compression="auto",
+    duckdb_compression_level=None,
+    index=(),
+    index_scan=False,
+    index_scan_number=False,
+    compute_sha256=True,
+    ms2_mgf_only=False,
+    no_ms1=False,
+    ms2_only=False,
+    ms1_only=False,
+    start_scan=None,
+    end_scan=None,
+    start_index=None,
+    end_index=None,
+    no_chromatograms=False,
+    chromatograms_only=False,
+    issue_mode="warn",
+):
+    """Convert one mzML run into a schema-v3 mzDuck database."""
+    indexes = list(index or ())
+    if index_scan or index_scan_number:
+        indexes.append("scan")
+    result = convert_mzml_to_mzduck_v3(
+        mzml_path,
+        output_path,
+        overwrite=overwrite,
+        batch_size=batch_size,
+        duckdb_compression=duckdb_compression,
+        duckdb_compression_level=duckdb_compression_level,
+        indexes=indexes,
+        compute_sha256=compute_sha256,
+        ms2_mgf_only=ms2_mgf_only,
+        no_ms1=no_ms1,
+        ms2_only=ms2_only,
+        ms1_only=ms1_only,
+        start_scan=start_scan,
+        end_scan=end_scan,
+        start_index=start_index,
+        end_index=end_index,
+        no_chromatograms=no_chromatograms,
+        chromatograms_only=chromatograms_only,
+        issue_mode=issue_mode,
+    )
+    return result.path
+
+
+def convert_mzml_to_mzduck_v2_legacy(
+    mzml_path,
+    output_path,
+    *,
+    overwrite=False,
+    batch_size=5000,
     compression="zstd",
     compression_level=6,
     index_scan=False,
@@ -264,6 +318,7 @@ def convert_mzml_to_mzduck(
         metadata.update(extract_header_metadata(source))
         metadata.update(
             {
+                "schema_version": "2",
                 "import_mode": options["mode"],
                 "no_ms1": "true" if options["no_ms1"] else "false",
                 "start_scan": ""
@@ -537,6 +592,59 @@ def convert_mzml_to_parquet(
     *,
     overwrite=False,
     batch_size=5000,
+    parquet_compression="zstd",
+    parquet_compression_level=6,
+    index=(),
+    index_scan=False,
+    index_scan_number=False,
+    compute_sha256=True,
+    ms2_mgf_only=False,
+    no_ms1=False,
+    ms2_only=False,
+    ms1_only=False,
+    start_scan=None,
+    end_scan=None,
+    start_index=None,
+    end_index=None,
+    no_chromatograms=False,
+    chromatograms_only=False,
+    issue_mode="warn",
+    zip_output=False,
+):
+    indexes = list(index or ())
+    if index_scan or index_scan_number:
+        indexes.append("scan")
+    result = convert_mzml_to_parquet_v3(
+        mzml_path,
+        output_path,
+        overwrite=overwrite,
+        batch_size=batch_size,
+        parquet_compression=parquet_compression,
+        parquet_compression_level=parquet_compression_level,
+        compute_sha256=compute_sha256,
+        indexes=indexes,
+        issue_mode=issue_mode,
+        ms2_mgf_only=ms2_mgf_only,
+        no_ms1=no_ms1,
+        ms2_only=ms2_only,
+        ms1_only=ms1_only,
+        start_scan=start_scan,
+        end_scan=end_scan,
+        start_index=start_index,
+        end_index=end_index,
+        no_chromatograms=no_chromatograms,
+        chromatograms_only=chromatograms_only,
+        zip_output=zip_output,
+    )
+    return result.path
+
+
+def convert_mzml_to_parquet_v2_legacy(
+    mzml_path,
+    output_path,
+    *,
+    overwrite=False,
+    batch_size=5000,
     compression="zstd",
     compression_level=6,
     index_scan=False,
@@ -606,6 +714,7 @@ def convert_mzml_to_mgf_parquet(
     compression_level=6,
     start_scan=None,
     end_scan=None,
+    _return_issue_count=False,
 ):
     source = Path(mzml_path)
     output = Path(output_path)
@@ -624,6 +733,8 @@ def convert_mzml_to_mgf_parquet(
     temp_output = output.with_name(
         f".{output.name}.mgf-staging.{uuid.uuid4().hex}.parquet"
     )
+    unresolved_errors = 0
+    issue_messages = []
     try:
         try:
             convert_mzml_to_mzduck(
@@ -631,15 +742,17 @@ def convert_mzml_to_mgf_parquet(
                 temp_db,
                 overwrite=True,
                 batch_size=batch_size,
-                compression=compression,
-                compression_level=compression_level,
+                duckdb_compression="auto",
                 compute_sha256=False,
                 ms2_mgf_only=True,
                 start_scan=start_scan,
                 end_scan=end_scan,
             )
         except ValueError as exc:
-            if str(exc) == "No spectra matched the requested mzDuck import options":
+            if str(exc) in {
+                "No spectra matched the requested mzDuck import options",
+                "No spectra or chromatograms matched the requested import options",
+            }:
                 raise ValueError(
                     "Selected mzML spectra do not contain any MS2 spectra for mzml-mgf export"
                 ) from exc
@@ -651,6 +764,10 @@ def convert_mzml_to_mgf_parquet(
                     "Selected mzML spectra do not contain any MS2 spectra for mzml-mgf export"
                 )
             metadata = dict(conn.execute("SELECT key, value FROM run_metadata").fetchall())
+            unresolved_errors = int(metadata.get("unresolved_error_count") or 0)
+            issue_messages = conn.execute(
+                "SELECT code, message FROM import_issues WHERE NOT resolved ORDER BY issue_index"
+            ).fetchall()
             metadata["mgf_title_source"] = mgf_parquet_title_source(output)
             copy_query_to_parquet(
                 conn,
@@ -665,6 +782,8 @@ def convert_mzml_to_mgf_parquet(
     finally:
         safe_remove_database_artifacts(temp_db)
         safe_unlink(temp_output)
+    if _return_issue_count:
+        return output, unresolved_errors, issue_messages
     return output
 
 
@@ -905,6 +1024,23 @@ def copy_query_to_parquet(
 
 def mgf_parquet_projection_query(metadata: dict[str, str]) -> str:
     title_source = metadata.get("mgf_title_source") or "mzduck"
+    if metadata.get("schema_version") == "3":
+        return f"""
+            SELECT
+                scan_number,
+                source_index,
+                CAST(rt_seconds / 60.0 AS DOUBLE) AS rt,
+                precursor_mz,
+                precursor_intensity,
+                precursor_charge,
+                '{duckdb_sql_string(title_source)}' AS title,
+                'minute' AS rt_unit,
+                CAST(rt_seconds AS DOUBLE) AS rt_seconds,
+                COALESCE(mz_f32, mz_f64) AS mz_array,
+                COALESCE(intensity_f32, intensity_f64) AS intensity_array
+            FROM mgf
+            ORDER BY spectrum_index
+        """
     rt_unit = metadata.get("rt_unit") or ""
     rt_seconds_expr = mgf_parquet_rt_seconds_expression(rt_unit)
     return f"""

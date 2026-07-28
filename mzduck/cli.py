@@ -7,9 +7,13 @@ import json
 import sys
 from pathlib import Path
 
+import duckdb
+
 from .export_mgf import export_mgf_parquet
+from .diff import diff_paths, format_diff_text
 from .file import MzDuckFile
 from .import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
+from .validation import format_validation_text, validate_path
 
 
 class HelpFormatter(argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefaultsHelpFormatter):
@@ -119,6 +123,30 @@ Defaults:
   mzML export defaults to the stored/source dtype unless precision flags are used.
 """
 
+# Schema-v3 summary shown by the top-level help. Detailed relation semantics live
+# in design/design.md and are intentionally not duplicated in every subcommand.
+MAIN_DESCRIPTION = """\
+mzDuck converts mzML into schema-v3 DuckDB or Parquet analysis containers.
+
+The full profile preserves centroid/profile spectra, mixed polarity,
+chromatograms, nested precursor/scan structures, arbitrary typed arrays, and
+raw encoded fallbacks. Schema-v2 DuckDB files remain readable.
+"""
+
+MAIN_EPILOG = """\
+Examples:
+  mzduck convert input.mzML -o output.mzduck --overwrite
+  mzduck convert input.mzML.gz -o out.parquet.zip --parquet-zip --overwrite
+  mzduck validate output.mzduck --json
+  mzduck diff input.mzML output.mzduck
+  mzduck inspect output.mzduck --json
+  mzduck export-mgf output.mzduck -o output.mgf --overwrite
+  mzduck export-mzml output.mzduck -o output.mzML --mz64 --inten32 --overwrite
+
+The full DuckDB profile exposes `mgf` as a view. `--ms2-mgf-only` stores a
+physical MGF table and intentionally omits the complete mzML detail model.
+"""
+
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -133,7 +161,7 @@ def build_parser():
         "convert",
         help="convert mzML to mzDuck or Parquet",
         formatter_class=HelpFormatter,
-        description="Convert one centroid mzML or mzML.gz file into DuckDB-backed mzDuck or physical Parquet output.",
+        description="Convert one mzML or mzML.gz file into schema-v3 DuckDB or Parquet output.",
         epilog="""\
 Examples:
   mzduck convert input.mzML -o output.mzduck --overwrite
@@ -147,13 +175,12 @@ Examples:
   mzduck convert mzduck/example_data/tiny.mzML /tmp/tiny.mzduck --batch-size 1 --no-sha256
 
 Table modes:
-  default         run_metadata, physical mgf, detail ms2_spectra,
-                  MS1 when present, MSn tables when present, and non-empty
-                  fallback tables
-  --ms2-mgf-only  run_metadata plus physical mgf only
-  --ms2-only      run_metadata, physical mgf, detail ms2_spectra, and any
-                  non-empty fallback tables
-  --ms1-only      run_metadata plus ms1_spectra only
+  default         full normalized spectra and chromatograms; mgf is a view
+  --ms2-mgf-only  physical MGF payload plus metadata and import issues
+  --ms2-only      full normalized relations restricted to MS2 spectra
+  --ms1-only      full normalized relations restricted to MS1 spectra
+  --chromatograms-only
+                  full normalized relations restricted to chromatograms
 
 Container modes:
   default         write one DuckDB-backed .mzduck file
@@ -169,16 +196,27 @@ Container modes:
     convert.add_argument("--batch-size", type=int, default=5000, help="number of spectra per insert batch")
     convert.add_argument("--no-sha256", action="store_true", help="skip source file SHA-256 hashing")
     convert.add_argument(
-        "--compression",
+        "--duckdb-compression",
         choices=["zstd", "auto", "uncompressed"],
-        default="zstd",
-        help="compression policy for DuckDB output and Parquet members",
+        default="auto",
+        help="compression policy for DuckDB output",
     )
     convert.add_argument(
-        "--compression-level",
+        "--duckdb-compression-level",
+        type=int,
+        help="requested zstd compression level for DuckDB output",
+    )
+    convert.add_argument(
+        "--parquet-compression",
+        choices=["zstd", "uncompressed"],
+        default="zstd",
+        help="compression policy for Parquet members",
+    )
+    convert.add_argument(
+        "--parquet-compression-level",
         type=int,
         default=6,
-        help="requested zstd compression level when zstd is used",
+        help="requested zstd compression level for Parquet members",
     )
     convert.add_argument(
         "--index-scan-number",
@@ -189,6 +227,19 @@ Container modes:
         "--index-scan",
         action="store_true",
         help="create idx_mgf_scan_number on physical mgf(scan_number)",
+    )
+    convert.add_argument(
+        "--index",
+        action="append",
+        choices=["spectrum", "scan", "id"],
+        default=[],
+        help="create an index; repeat for multiple targets",
+    )
+    convert.add_argument(
+        "--issue-mode",
+        choices=["warn", "strict", "repair"],
+        default="warn",
+        help="handling policy for content errors",
     )
     container = convert.add_argument_group("container selection")
     container.add_argument(
@@ -215,12 +266,12 @@ Container modes:
     mode.add_argument(
         "--ms2-only",
         action="store_true",
-        help="build an MS2-only compact file with physical mgf plus detail ms2_spectra",
+        help="keep only MS2 spectra in the full normalized profile",
     )
     mode.add_argument(
         "--ms1-only",
         action="store_true",
-        help="keep only MS1 spectra and run_metadata",
+        help="keep only MS1 spectra in the full normalized profile",
     )
     mode.add_argument(
         "--start-scan",
@@ -232,13 +283,17 @@ Container modes:
         type=int,
         help="inclusive upper scan_number bound",
     )
+    mode.add_argument("--start-index", type=int, help="inclusive lower source index bound")
+    mode.add_argument("--end-index", type=int, help="inclusive upper source index bound")
+    mode.add_argument("--no-chromatograms", action="store_true", help="exclude chromatograms")
+    mode.add_argument("--chromatograms-only", action="store_true", help="exclude spectra and keep chromatograms")
 
     mzml_mgf = subparsers.add_parser(
         "mzml-mgf",
         help="convert mzML to a single self-describing MGF parquet file",
         formatter_class=HelpFormatter,
         description=(
-            "Convert one centroid mzML or mzML.gz file into one self-describing "
+            "Convert one mzML or mzML.gz file into one self-describing "
             "MGF parquet file."
         ),
         epilog="""\
@@ -272,13 +327,13 @@ Notes:
         help="number of spectra per insert batch",
     )
     mzml_mgf.add_argument(
-        "--compression",
-        choices=["zstd", "auto", "uncompressed"],
+        "--parquet-compression",
+        choices=["zstd", "uncompressed"],
         default="zstd",
         help="compression policy for the output parquet file",
     )
     mzml_mgf.add_argument(
-        "--compression-level",
+        "--parquet-compression-level",
         type=int,
         default=6,
         help="requested zstd compression level when zstd is used",
@@ -369,6 +424,21 @@ Notes:
     )
     inspect.add_argument("input_mzduck", metavar="input.mzduck")
     inspect.add_argument("--json", action="store_true", help="write machine-readable JSON")
+
+    validate = subparsers.add_parser("validate", help="validate an mzDuck container")
+    validate.add_argument("input", metavar="input")
+    validate.add_argument("--json", action="store_true", help="write machine-readable JSON")
+    validate.add_argument("--no-checksums", action="store_true", help="skip Parquet member SHA-256 checks")
+    validate.add_argument("--max-issues", type=int, default=100, help="maximum issue details to report")
+
+    diff = subparsers.add_parser("diff", help="semantically compare mzML or mzDuck inputs")
+    diff.add_argument("left")
+    diff.add_argument("right")
+    diff.add_argument("--ppm", type=float, help="relative tolerance in parts per million")
+    diff.add_argument("--atol", type=float, help="absolute numeric tolerance")
+    diff.add_argument("--rtol", type=float, help="relative numeric tolerance")
+    diff.add_argument("--json", action="store_true", help="write machine-readable JSON")
+    diff.add_argument("--max-issues", type=int, default=100, help="maximum issue details to report")
     return parser
 
 
@@ -420,6 +490,17 @@ def resolve_precision(args, parser):
     return mz_precision, intensity_precision
 
 
+def print_import_issues(handle):
+    try:
+        rows = handle.conn.execute(
+            "SELECT code, message FROM import_issues WHERE NOT resolved ORDER BY issue_index"
+        ).fetchall()
+    except Exception:
+        return
+    for code, message in rows:
+        print(f"mzduck issue: {code}: {message}", file=sys.stderr)
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -434,8 +515,9 @@ def main(argv=None):
                     output,
                     overwrite=args.overwrite,
                     batch_size=args.batch_size,
-                    compression=args.compression,
-                    compression_level=args.compression_level,
+                    parquet_compression=args.parquet_compression,
+                    parquet_compression_level=args.parquet_compression_level,
+                    index=args.index,
                     index_scan=args.index_scan,
                     index_scan_number=args.index_scan_number,
                     compute_sha256=not args.no_sha256,
@@ -445,6 +527,11 @@ def main(argv=None):
                     ms1_only=args.ms1_only,
                     start_scan=args.start_scan,
                     end_scan=args.end_scan,
+                    start_index=args.start_index,
+                    end_index=args.end_index,
+                    no_chromatograms=args.no_chromatograms,
+                    chromatograms_only=args.chromatograms_only,
+                    issue_mode=args.issue_mode,
                     zip_output=args.parquet_zip,
                 )
             else:
@@ -453,8 +540,9 @@ def main(argv=None):
                     output,
                     overwrite=args.overwrite,
                     batch_size=args.batch_size,
-                    compression=args.compression,
-                    compression_level=args.compression_level,
+                    duckdb_compression=args.duckdb_compression,
+                    duckdb_compression_level=args.duckdb_compression_level,
+                    index=args.index,
                     index_scan=args.index_scan,
                     index_scan_number=args.index_scan_number,
                     compute_sha256=not args.no_sha256,
@@ -464,22 +552,39 @@ def main(argv=None):
                     ms1_only=args.ms1_only,
                     start_scan=args.start_scan,
                     end_scan=args.end_scan,
+                    start_index=args.start_index,
+                    end_index=args.end_index,
+                    no_chromatograms=args.no_chromatograms,
+                    chromatograms_only=args.chromatograms_only,
+                    issue_mode=args.issue_mode,
                 )
+                unresolved = int(handle.metadata().get("unresolved_error_count") or 0)
+                print_import_issues(handle)
                 handle.close()
+                if unresolved:
+                    return 1
+            if args.parquet or args.parquet_zip:
+                with MzDuckFile.open(output, read_only=True) as handle:
+                    print_import_issues(handle)
+                    if int(handle.metadata().get("unresolved_error_count") or 0):
+                        return 1
             return 0
         if args.command == "mzml-mgf":
             output = resolve_output(args, "output_mgf_parquet", parser)
-            convert_mzml_to_mgf_parquet(
+            _, unresolved, issue_messages = convert_mzml_to_mgf_parquet(
                 args.input_mzml,
                 output,
                 overwrite=args.overwrite,
                 batch_size=args.batch_size,
-                compression=args.compression,
-                compression_level=args.compression_level,
+                compression=args.parquet_compression,
+                compression_level=args.parquet_compression_level,
                 start_scan=args.start_scan,
                 end_scan=args.end_scan,
+                _return_issue_count=True,
             )
-            return 0
+            for code, message in issue_messages:
+                print(f"mzduck issue: {code}: {message}", file=sys.stderr)
+            return 1 if unresolved else 0
         if args.command == "export-mgf":
             output = resolve_output(args, "output_mgf", parser)
             input_path = Path(args.input_source)
@@ -513,6 +618,30 @@ def main(argv=None):
                 for key, value in summary.items():
                     print(f"{key}: {value}")
             return 0
+        if args.command == "validate":
+            report = validate_path(
+                args.input,
+                verify_checksums=not args.no_checksums,
+                max_issues=args.max_issues,
+            )
+            print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else format_validation_text(report))
+            if any(issue.code == "unreadable_container" for issue in report.issues):
+                return 2
+            return 0 if report.valid else 1
+        if args.command == "diff":
+            report = diff_paths(
+                args.left,
+                args.right,
+                ppm=args.ppm,
+                atol=args.atol,
+                rtol=args.rtol,
+                max_issues=args.max_issues,
+            )
+            print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else format_diff_text(report))
+            return 0 if report.equal else 1
+    except (FileNotFoundError, PermissionError, OSError, duckdb.Error) as exc:
+        print(f"mzduck: error: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"mzduck: error: {exc}", file=sys.stderr)
         return 1

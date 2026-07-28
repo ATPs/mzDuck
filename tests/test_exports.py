@@ -78,7 +78,7 @@ def test_export_mgf_from_self_describing_parquet(tiny_mzml, tmp_path):
     assert int(spectra[0]["params"]["charge"][0]) == 2
 
 
-def test_export_mgf_from_parquet_after_skipping_invalid_precursor_charge(
+def test_export_mgf_from_parquet_keeps_spectrum_with_invalid_charge_null(
     tiny_invalid_charge_mzml, tmp_path
 ):
     parquet_path = tmp_path / "tiny-invalid.mgf.parquet"
@@ -94,15 +94,16 @@ def test_export_mgf_from_parquet_after_skipping_invalid_precursor_charge(
             "--batch-size",
             "1",
         ]
-    ) == 0
+    ) == 1
     assert main(["export-mgf", str(parquet_path), str(output)]) == 0
 
     text = output.read_text()
-    assert text.count("BEGIN IONS") == 1
+    assert text.count("BEGIN IONS") == 2
     assert text.count("CHARGE=") == 1
     spectra = list(mgf.read(str(output)))
-    assert len(spectra) == 1
-    assert int(spectra[0]["params"]["charge"][0]) == 3
+    assert len(spectra) == 2
+    assert "charge" not in spectra[0]["params"]
+    assert int(spectra[1]["params"]["charge"][0]) == 3
 
 
 def test_export_mgf_rejects_physical_parquet_member(tiny_mzml, tmp_path, capsys):
@@ -122,7 +123,7 @@ def test_export_mgf_rejects_physical_parquet_member(tiny_mzml, tmp_path, capsys)
             "--no-sha256",
         ]
     ) == 0
-    assert main(["export-mgf", str(parquet_dir / "mgf.parquet"), str(output)]) == 1
+    assert main(["export-mgf", str(parquet_dir / "spectra.parquet"), str(output)]) == 1
 
     captured = capsys.readouterr()
     assert "self-describing mzduck mzml-mgf parquet output" in captured.err
@@ -138,7 +139,7 @@ def test_export_mzml_is_parseable(tiny_mzduck, tmp_path):
     assert len(spectra) == 2
     assert spectra[0]["ms level"] == 2
     assert spectra[0]["id"] == "controllerType=0 controllerNumber=1 scan=1"
-    assert spectra[0]["scanList"]["scan"][0]["scan start time"] == 1.5
+    assert spectra[0]["scanList"]["scan"][0]["scan start time"] == 90.0
     assert list(spectra[1]["m/z array"]) == [300.0, 250.0]
 
     tree = etree.parse(str(output))

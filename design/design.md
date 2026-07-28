@@ -1,293 +1,86 @@
-# mzDuck v2 Design
+# mzDuck schema v3 design
 
-Date: 2026-04-17
+## Scope and compatibility
 
-## Purpose
+mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.0 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
 
-mzDuck v2 is a compact relational representation of centroid mzML that aims to keep most of the size win of mzMLb while still preserving the structured information needed for useful mzML round-trip export.
+The full profile preserves centroid and profile spectra, mixed polarity, chromatograms, multiple scans and scan windows, multiple precursors and selected ions, activation/product data, arbitrary binary arrays, and typed CV/user parameters. The spectrum-only selection modes exclude chromatograms. `--ms2-mgf-only` is intentionally a smaller MGF-native contract rather than a complete mzML archive.
 
-## Main storage idea
+## Identity and units
 
-The current design splits MS2 storage into two layers:
-
-- `mgf`
-  physical MS2 payload table for the MGF-native contract
-- `ms2_spectra`
-  physical detail-only MS2 table keyed by `scan_number`
-
-This removes the worst MS2 duplication while still letting full/default output keep important mzML detail.
+- `spectrum_index` and `chromatogram_index` are dense, zero-based container identities.
+- `source_index` records source order.
+- native IDs remain exact through a run-level exact template or per-entity override.
+- `scan_number` is nullable and non-unique. `get_spectrum(scan_number)` raises `AmbiguousLookupError` if more than one spectrum matches.
+- retention and chromatogram time values are stored in seconds.
+- ion injection time is stored in milliseconds.
+- unit conversion retains the source physical dtype where NumPy permits it.
 
 ## Physical relations
 
-### Always present
+The full DuckDB profile uses normalized relations:
 
-- `run_metadata`
+- `run_metadata`: provenance, feature/profile metadata, source/header fragments, counts, and embedded manifest.
+- `spectra` / `spectrum_data`: scalar spectrum metadata and primary arrays.
+- `scans` / `scan_windows`: one-to-many acquisition descriptions.
+- `chromatograms` / `chromatogram_data`: chromatogram metadata and primary arrays.
+- `precursors` / `selected_ions` / `products`: shared spectrum/chromatogram precursor and product model.
+- `array_definitions`: interned array type, physical dtype, units, data-processing reference, and raw encoding descriptor.
+- `auxiliary_arrays`: arbitrary parallel typed or raw arrays.
+- `entity_params`: sparse typed CV/user parameter values with structural scope and ordinals.
+- `import_issues`: structured errors, warnings, and deterministic repairs.
 
-### Present when MS2 is included
+`mgf` is a derived view in the full DuckDB profile. It is a physical table only in `mgf-compact`, where the richer normalized relations are intentionally absent. Empty optional relations are omitted from Parquet containers.
 
-- `mgf`
+## Binary arrays
 
-### Present when richer MS2 detail is included
+Supported physical payloads are `f32`, `f64`, `i32`, `i64`, ASCII bytes, and raw bytes. Array definitions are interned so accessions, names, units, source dtype, and encoding metadata are not repeated per entity.
 
-- `ms2_spectra`
+If an array cannot be decoded without guessing, mzDuck stores the bytes after base64 decoding but before decompression/interpretation. `raw_encoding_json` identifies this as `base64-decoded-encoded-bytes` and retains the compression accessions and encoded length. A raw fallback is an unresolved content error, so warn mode keeps the container but validation and CLI exit status report failure; strict mode stops at the first error. mzML export puts the stored bytes and encoding descriptors back into a binary data array without interpreting them.
 
-### Optional
+## Import issue policies
 
-- `ms1_spectra`
-- `ms3_spectra`, `ms4_spectra`, ...
-- `spectrum_text_overrides`
-- `spectrum_extra_params`
+- `warn`: preserve as much content as possible, store unresolved issues, and finish the output. CLI exit code is 1 when unresolved errors remain.
+- `strict`: stop at the first unresolved content error.
+- `repair`: perform only deterministic, lossless structural repairs and record the original value, repaired value, and rule. It never silently guesses.
 
-Empty optional tables are dropped before final output.
+For example, a declared array length can be repaired from successfully decoded arrays. An out-of-range optional charge is set to null while the original value is retained in `import_issues`; the spectrum and its arrays are not discarded.
 
-## Canonical columns
+## Text reconstruction and parameters
 
-### `mgf`
+Native IDs and recognized filter strings use exact-or-rule compression only when a rule reproduces every applicable selected value. Otherwise the original string is stored. Parameters use sparse typed union columns (`bool`, `int`, `float`, `string`, or null). Semantic comparison normalizes equivalent numeric parameter representations; parameter and array order changes are informational, while content changes fail.
 
-Stored columns:
+## Containers and manifest
 
-- `scan_number`
-- `source_index`
-- `rt`
-- `precursor_mz`
-- `precursor_intensity`
-- `precursor_charge`
-- `mz_array`
-- `intensity_array`
+All v3 outputs declare schema/profile/writer information and relation row counts in a manifest. DuckDB embeds it in `run_metadata`. Parquet directories and ZIP containers store `mzduck_manifest.json` with member roles, schema hashes, row counts, and SHA-256 checksums. ZIP members use `ZIP_STORED`; readers reject absolute paths, parent traversal, and duplicate members before extraction.
 
-Not stored:
+The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only.
 
-- `title`
+## Public API
 
-`TITLE` is derived from run metadata plus scan number and charge.
+Canonical records are nested dictionaries containing arrays, scans, precursors, selected ions, products, parameters, and issues. Legacy flat spectrum aliases remain available for common fields and primary arrays.
 
-### `ms2_spectra`
+Primary lookup and iteration methods are:
 
-Stored columns:
+- `get_spectrum_by_index`, `get_spectrum_by_id`, `get_spectrum`, `iter_spectra`
+- `get_chromatogram_by_index`, `get_chromatogram_by_id`, `iter_chromatograms`
 
-- `scan_number`
-- `instrument_configuration_ref`
-- `collision_energy`
-- `activation_type`
-- `isolation_window_target`
-- `isolation_window_lower`
-- `isolation_window_upper`
-- `precursor_scan_number`
-- `base_peak_mz`
-- `base_peak_intensity`
-- `tic`
-- `lowest_mz`
-- `highest_mz`
-- `ion_injection_time`
-- `monoisotopic_mz`
-- `scan_window_lower`
-- `scan_window_upper`
+## Validation and semantic diff
 
-Not stored here:
+`mzduck validate` checks the schema, dense keys and ordinals, references, union payloads, array lengths, parameter unions, manifest row counts, stored unresolved issues, and Parquet checksums. Schema-v2 files are checked through the read adapter.
 
-- RT
-- precursor payload
-- arrays
-- `title`
-- row-wise `native_id`
-- row-wise `spectrum_ref`
-- row-wise `filter_string` when exact reconstruction exists
+`mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
 
-## Mode semantics
+Both commands use exit code 0 for valid/equal, 1 for content invalid/different, and 2 for argument, I/O, or unreadable-input failures.
 
-### Default
+## Compression and performance policy
 
-Stores:
+DuckDB and Parquet compression controls are separate. DuckDB defaults to `auto`; Parquet defaults to Zstd level 6. Requested indexes are explicit (`spectrum`, `scan`, `id`) and unavailable in Parquet containers.
 
-- `run_metadata`
-- `mgf`
-- `ms2_spectra`
-- optional MS1 and higher MSn tables
-- non-empty fallback tables
+The compact profile must not exceed the same-content v2 container and whole-spectrum reads/MGF export may regress by at most 20% against v2. Benchmarks must report the exact corpus, profile, precision, warm-up, repeated measurements, output sizes, and environment. Full v3 stores substantially more content than v2, so full-profile size is not compared as though the payload were identical.
 
-### `--ms2-only`
-
-Stores:
-
-- `run_metadata`
-- `mgf`
-- `ms2_spectra`
-- non-empty fallback tables
-
-### `--ms2-mgf-only`
-
-Stores:
-
-- `run_metadata`
-- `mgf`
-
-This mode is intentionally smaller and does not preserve the richer mzML detail layer.
-
-### `--ms1-only`
-
-Stores:
-
-- `run_metadata`
-- `ms1_spectra`
-
-## Reconstruction policy
-
-### Exact-or-raw rule
-
-If a field can be reconstructed exactly for the full selected run, store the rule once.
-If not, store the original exact value.
-
-This policy drives:
-
-- `native_id`
-- `spectrum_ref`
-- `filter_string`
-
-### Templates
-
-Run-level templates are stored in `run_metadata`:
-
-- `native_id_template`
-- `spectrum_ref_template`
-
-Only mismatching rows go into `spectrum_text_overrides`.
-
-### Filter strings
-
-Filter-string handling is run-specific.
-
-- rules are implemented as encoder candidates
-- candidates must match the full selected run exactly
-- accepted rule id is written to `run_metadata`
-- if no rule matches exactly, mzDuck stores the original strings
-
-## Extra mzML params
-
-`spectrum_extra_params` is reserved for genuine extras that do not already have:
-
-- a clean typed column
-- an exact run-level template
-
-The design prefers promoting repeated structural mzML information into typed fields when that reduces size and improves export fidelity.
-
-## Input formats
-
-Supported input files:
-
-- `.mzML`
-- `.mzML.gz`
-
-Runtime note:
-
-- ordinary mzML input does not need extra compression helpers
-- MS-Numpress-compressed mzML requires the optional `pynumpress` package to be installed and loadable in the active Python environment
-
-`run_metadata` records:
-
-- `source_format = mzML`
-- `source_compression = none|gzip`
-
-## Output containers
-
-### DuckDB
-
-Default output is one `.mzduck` file.
-
-- writer uses staging plus a fresh final database copy
-- `COPY FROM DATABASE` is attempted first
-- if DuckDB fails on a large run during that step, mzDuck falls back to table-by-table copy into the fresh final database
-- final file is validated before rename
-
-### Parquet folder
-
-`mzduck convert --parquet`
-
-- writes one parquet file per physical relation
-- omits derived views
-- omits empty optional relations
-
-### Parquet zip
-
-`mzduck convert --parquet-zip`
-
-- writes the same parquet members into one zip archive
-- zip-level compression is disabled
-
-### Single-file MGF parquet
-
-`mzduck mzml-mgf`
-
-- writes one self-describing parquet file for MS2 MGF export
-- keeps the physical `mgf` payload columns
-- adds derived `title`, `rt_unit`, and `rt_seconds`
-- stores only the file-name title source in `title`
-- is intended to pair with `mzduck export-mgf input.mgf.parquet -o output.mgf`
-- is CLI-only and is not opened by `MzDuckFile.open()`
-- remains distinct from `mzduck convert --parquet`, which exports physical relations as-is
-
-## Reader/export behavior
-
-### `MzDuckFile.get_spectrum()`
-
-- joins `mgf` with `ms2_spectra` when detail exists
-- returns MGF-native spectra plus derived `title` in `--ms2-mgf-only`
-- reconstructs `native_id`, `spectrum_ref`, and `filter_string` from templates and overrides
-
-### `export_mgf()`
-
-- reads physical `mgf`
-- derives `TITLE`
-- for self-describing `*.mgf.parquet`, reconstructs the full TITLE from the
-  stored title source plus `scan_number` and charge
-
-### malformed precursor charge values
-
-- if a selected spectrum has a precursor charge outside the signed `TINYINT`
-  range used by mzDuck storage, mzDuck skips that spectrum during import
-- the converter prints a warning to stderr and records the warning in metadata
-- included-count metadata is based on the spectra that were actually written
-
-### `export_mzml()`
-
-- uses `mgf` for arrays, RT, precursor payload, and source order
-- uses `ms2_spectra` when present for richer detail reconstruction
-- merges text overrides and extra params
-
-## Compatibility
-
-- new writes default to `schema_version = 2`
-- readers still support v1 and v2
-- top-level Python API remains importable:
-  `MzDuckFile`, `from_mzml`, `open`, `to_mgf`, `to_mzml`
-
-## Validation snapshot
-
-Observed size results from the April 17 validation run:
-
-- `1556259.v2.mzduck` is 90.26 MiB, down from the previous 120.01 MiB default file
-- `1556259.v2.ms2-mgf-only.mzduck` is 90.26 MiB, down from the previous 135.01 MiB `--ms2-mgf-only` file
-- the matching `1556259.mzMLb` benchmark is 83.26 MiB, so the current v2 default output is within about 7 MiB
-- across the fixed 10-file `.mzML.gz` PRIDE validation set, default DuckDB output averaged 97.2% of source gzip size, with a range of 89.9% to 102.3%
-- on the three-file compact-mode sample set, `--ms2-mgf-only` measured 144.26 MiB for `708040`, 8.26 MiB for `1802513`, and 68.76 MiB for `1861786`
-- on the same sample set, `--parquet-zip` tracked default physical-table size closely at 281.47 MiB, 80.39 MiB, and 161.99 MiB
-
-This closes the original open-ended size-analysis note for the April 17 redesign work. Broader cross-project benchmarking can still be done later, but it is no longer a missing deliverable for the v2 rollout.
-
-## Validation priorities
-
-The current acceptance focus is:
-
-- exact scan order
-- exact `native_id`
-- exact `spectrumRef`
-- exact filter-string recovery when a run-level rule exists
-- correct raw fallback when no exact rule exists
-- structurally different outputs for full/default vs `--ms2-mgf-only`
-- no empty optional tables in final outputs
-- correct `.mzML.gz` handling
-- correct parquet/parquet-zip physical exports
-
-## Project note workflow
-
-- detailed work logs continue to use timestamped files in `design/develop-notes/`
-- key change summaries are now kept in the single rolling file `design/key-changes/key-changes.md`
+The schema-v3 acceptance benchmark used PRIDE `PXD010154/1556259.mzML.gz`
+(55,814 MS2 spectra). The fresh-copy MGF-compact v3 container was 93,073,408
+bytes versus 117,714,944 bytes for the same-content v2 baseline. After warm-up,
+three repeated measurements produced v3/v2 median ratios of 1.153 for 100
+whole-spectrum reads and 0.994 for full MGF export.

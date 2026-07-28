@@ -1,0 +1,159 @@
+{
+  "format": "mzDuck",
+  "schema_version": 3,
+  "manifest_version": 1,
+  "enums": {
+    "owner_kind": {"spectrum": 1, "chromatogram": 2},
+    "polarity": {"unknown": 0, "positive": 1, "negative": -1},
+    "representation": {"unknown": 0, "centroid": 1, "profile": 2}
+  },
+  "relations": {
+    "run_metadata": {
+      "role": "run_metadata",
+      "columns": [["key", "VARCHAR", false], ["value", "VARCHAR", true]],
+      "logical_key": ["key"]
+    },
+    "spectra": {
+      "role": "spectrum_metadata",
+      "columns": [
+        ["spectrum_index", "UBIGINT", false], ["source_index", "UBIGINT", false],
+        ["native_id_override", "VARCHAR", true], ["scan_number", "BIGINT", true],
+        ["ms_level", "UTINYINT", true], ["rt_seconds", "DOUBLE", true],
+        ["polarity", "TINYINT", false], ["representation", "UTINYINT", false],
+        ["default_array_length", "UBIGINT", true], ["data_processing_ref", "VARCHAR", true],
+        ["source_file_ref", "VARCHAR", true], ["spot_id", "VARCHAR", true],
+        ["base_peak_mz", "DOUBLE", true], ["base_peak_intensity", "DOUBLE", true],
+        ["tic", "DOUBLE", true], ["lowest_mz", "DOUBLE", true], ["highest_mz", "DOUBLE", true]
+      ],
+      "logical_key": ["spectrum_index"]
+    },
+    "spectrum_data": {
+      "role": "spectrum_primary_arrays",
+      "columns": [
+        ["spectrum_index", "UBIGINT", false],
+        ["mz_array_ordinal", "UINTEGER", true], ["mz_definition_id", "UINTEGER", true],
+        ["mz_f32", "FLOAT[]", true], ["mz_f64", "DOUBLE[]", true], ["mz_i32", "INTEGER[]", true], ["mz_i64", "BIGINT[]", true], ["mz_ascii", "BLOB", true], ["mz_raw", "BLOB", true],
+        ["intensity_array_ordinal", "UINTEGER", true], ["intensity_definition_id", "UINTEGER", true],
+        ["intensity_f32", "FLOAT[]", true], ["intensity_f64", "DOUBLE[]", true], ["intensity_i32", "INTEGER[]", true], ["intensity_i64", "BIGINT[]", true], ["intensity_ascii", "BLOB", true], ["intensity_raw", "BLOB", true]
+      ],
+      "logical_key": ["spectrum_index"]
+    },
+    "scans": {
+      "role": "spectrum_scans",
+      "columns": [
+        ["spectrum_index", "UBIGINT", false], ["scan_ordinal", "UINTEGER", false],
+        ["start_time_seconds", "DOUBLE", true], ["instrument_configuration_ref", "VARCHAR", true],
+        ["filter_string_override", "VARCHAR", true], ["ion_injection_time_ms", "DOUBLE", true],
+        ["preset_scan_configuration", "UINTEGER", true], ["spectrum_ref", "VARCHAR", true]
+      ],
+      "logical_key": ["spectrum_index", "scan_ordinal"]
+    },
+    "scan_windows": {
+      "role": "scan_windows",
+      "columns": [
+        ["spectrum_index", "UBIGINT", false], ["scan_ordinal", "UINTEGER", false],
+        ["window_ordinal", "UINTEGER", false], ["lower_mz", "DOUBLE", true], ["upper_mz", "DOUBLE", true]
+      ],
+      "logical_key": ["spectrum_index", "scan_ordinal", "window_ordinal"]
+    },
+    "chromatograms": {
+      "role": "chromatogram_metadata",
+      "columns": [
+        ["chromatogram_index", "UBIGINT", false], ["source_index", "UBIGINT", false],
+        ["native_id_override", "VARCHAR", true], ["default_array_length", "UBIGINT", true],
+        ["data_processing_ref", "VARCHAR", true], ["chromatogram_type_accession", "VARCHAR", true],
+        ["chromatogram_type_name", "VARCHAR", true], ["polarity", "TINYINT", false]
+      ],
+      "logical_key": ["chromatogram_index"]
+    },
+    "chromatogram_data": {
+      "role": "chromatogram_primary_arrays",
+      "columns": [
+        ["chromatogram_index", "UBIGINT", false],
+        ["time_array_ordinal", "UINTEGER", true], ["time_definition_id", "UINTEGER", true],
+        ["time_f32", "FLOAT[]", true], ["time_f64", "DOUBLE[]", true], ["time_i32", "INTEGER[]", true], ["time_i64", "BIGINT[]", true], ["time_ascii", "BLOB", true], ["time_raw", "BLOB", true],
+        ["intensity_array_ordinal", "UINTEGER", true], ["intensity_definition_id", "UINTEGER", true],
+        ["intensity_f32", "FLOAT[]", true], ["intensity_f64", "DOUBLE[]", true], ["intensity_i32", "INTEGER[]", true], ["intensity_i64", "BIGINT[]", true], ["intensity_ascii", "BLOB", true], ["intensity_raw", "BLOB", true]
+      ],
+      "logical_key": ["chromatogram_index"]
+    },
+    "precursors": {
+      "role": "precursors",
+      "columns": [
+        ["owner_kind", "UTINYINT", false], ["owner_index", "UBIGINT", false], ["precursor_ordinal", "UINTEGER", false],
+        ["precursor_spectrum_index", "UBIGINT", true], ["spectrum_ref_override", "VARCHAR", true],
+        ["source_file_ref", "VARCHAR", true], ["external_spectrum_id", "VARCHAR", true],
+        ["isolation_target_mz", "DOUBLE", true], ["isolation_lower_offset", "DOUBLE", true], ["isolation_upper_offset", "DOUBLE", true],
+        ["collision_energy", "DOUBLE", true], ["collision_energy_unit_accession", "VARCHAR", true], ["collision_energy_unit_name", "VARCHAR", true], ["collision_energy_unit_cv_ref", "VARCHAR", true]
+      ],
+      "logical_key": ["owner_kind", "owner_index", "precursor_ordinal"]
+    },
+    "selected_ions": {
+      "role": "selected_ions",
+      "columns": [
+        ["owner_kind", "UTINYINT", false], ["owner_index", "UBIGINT", false], ["precursor_ordinal", "UINTEGER", false], ["ion_ordinal", "UINTEGER", false],
+        ["mz", "DOUBLE", true], ["charge", "INTEGER", true], ["intensity", "DOUBLE", true],
+        ["intensity_unit_accession", "VARCHAR", true], ["intensity_unit_name", "VARCHAR", true], ["intensity_unit_cv_ref", "VARCHAR", true]
+      ],
+      "logical_key": ["owner_kind", "owner_index", "precursor_ordinal", "ion_ordinal"]
+    },
+    "products": {
+      "role": "products",
+      "columns": [
+        ["owner_kind", "UTINYINT", false], ["owner_index", "UBIGINT", false], ["product_ordinal", "UINTEGER", false],
+        ["isolation_target_mz", "DOUBLE", true], ["isolation_lower_offset", "DOUBLE", true], ["isolation_upper_offset", "DOUBLE", true]
+      ],
+      "logical_key": ["owner_kind", "owner_index", "product_ordinal"]
+    },
+    "array_definitions": {
+      "role": "array_definitions",
+      "columns": [
+        ["definition_id", "UINTEGER", false], ["context", "VARCHAR", false], ["role", "VARCHAR", false],
+        ["accession", "VARCHAR", true], ["name", "VARCHAR", false], ["nonstandard_name", "VARCHAR", true],
+        ["source_dtype_accession", "VARCHAR", true], ["source_dtype_name", "VARCHAR", true], ["physical_dtype", "VARCHAR", false],
+        ["unit_accession", "VARCHAR", true], ["unit_name", "VARCHAR", true], ["unit_cv_ref", "VARCHAR", true],
+        ["data_processing_ref", "VARCHAR", true], ["raw_encoding_json", "VARCHAR", true]
+      ],
+      "logical_key": ["definition_id"]
+    },
+    "auxiliary_arrays": {
+      "role": "auxiliary_arrays",
+      "columns": [
+        ["owner_kind", "UTINYINT", false], ["owner_index", "UBIGINT", false], ["array_ordinal", "UINTEGER", false], ["definition_id", "UINTEGER", false],
+        ["values_f32", "FLOAT[]", true], ["values_f64", "DOUBLE[]", true], ["values_i32", "INTEGER[]", true], ["values_i64", "BIGINT[]", true], ["values_ascii", "BLOB", true], ["values_raw", "BLOB", true]
+      ],
+      "logical_key": ["owner_kind", "owner_index", "array_ordinal"]
+    },
+    "entity_params": {
+      "role": "entity_parameters",
+      "columns": [
+        ["context", "VARCHAR", false], ["entity_index", "UBIGINT", false], ["scope", "VARCHAR", false],
+        ["parent_ordinal", "UINTEGER", true], ["owner_ordinal", "UINTEGER", true], ["param_ordinal", "UINTEGER", false],
+        ["param_kind", "VARCHAR", false], ["accession", "VARCHAR", true], ["name", "VARCHAR", false], ["cv_ref", "VARCHAR", true],
+        ["value_type", "VARCHAR", false], ["value_bool", "BOOLEAN", true], ["value_int", "BIGINT", true], ["value_float", "DOUBLE", true], ["value_string", "VARCHAR", true], ["value_xsd_type", "VARCHAR", true],
+        ["unit_accession", "VARCHAR", true], ["unit_name", "VARCHAR", true], ["unit_cv_ref", "VARCHAR", true]
+      ],
+      "logical_key": ["context", "entity_index", "scope", "parent_ordinal", "owner_ordinal", "param_ordinal"]
+    },
+    "import_issues": {
+      "role": "import_issues",
+      "columns": [
+        ["issue_index", "UBIGINT", false], ["severity", "VARCHAR", false], ["code", "VARCHAR", false],
+        ["context", "VARCHAR", true], ["entity_index", "UBIGINT", true], ["source_index", "UBIGINT", true],
+        ["path", "VARCHAR", true], ["message", "VARCHAR", false], ["original_value_json", "VARCHAR", true],
+        ["repaired_value_json", "VARCHAR", true], ["repair_rule", "VARCHAR", true], ["resolved", "BOOLEAN", false]
+      ],
+      "logical_key": ["issue_index"]
+    },
+    "mgf": {
+      "role": "mgf_compact_payload",
+      "profiles": ["mgf-compact"],
+      "columns": [
+        ["spectrum_index", "UBIGINT", false], ["source_index", "UBIGINT", false], ["scan_number", "BIGINT", true],
+        ["rt_seconds", "DOUBLE", true], ["precursor_mz", "DOUBLE", true], ["precursor_intensity", "DOUBLE", true], ["precursor_charge", "INTEGER", true],
+        ["mz_f32", "FLOAT[]", true], ["mz_f64", "DOUBLE[]", true], ["intensity_f32", "FLOAT[]", true], ["intensity_f64", "DOUBLE[]", true]
+      ],
+      "logical_key": ["spectrum_index"]
+    }
+  }
+}

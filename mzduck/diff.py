@@ -1,0 +1,367 @@
+"""Semantic comparison for mzML and mzDuck containers."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+from collections import Counter
+from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import numpy as np
+from lxml import etree
+
+from .file import MzDuckFile
+from .import_v3 import convert_mzml_to_mzduck_v3
+
+
+HEADER_KEYS = (
+    "cv_list_xml",
+    "file_description_xml",
+    "source_file_list_xml",
+    "referenceable_param_groups_xml",
+    "software_list_xml",
+    "instrument_configuration_xml",
+    "data_processing_xml",
+)
+SPECTRUM_KEYS = (
+    "spectrum_index",
+    "source_index",
+    "id",
+    "scan_number",
+    "ms_level",
+    "rt",
+    "rt_unit",
+    "polarity",
+    "representation",
+    "data_processing_ref",
+    "source_file_ref",
+    "spot_id",
+    "summary",
+    "scans",
+    "precursors",
+    "arrays",
+    "params",
+)
+CHROMATOGRAM_KEYS = (
+    "chromatogram_index",
+    "source_index",
+    "id",
+    "type",
+    "polarity",
+    "data_processing_ref",
+    "arrays",
+    "precursors",
+    "products",
+    "params",
+)
+
+
+@dataclass
+class DiffIssue:
+    severity: str
+    code: str
+    path: str
+    message: str
+    expected: object = None
+    actual: object = None
+
+
+class DiffReport:
+    def __init__(self, left, right, *, max_issues=100):
+        self.left = str(left)
+        self.right = str(right)
+        self.max_issues = int(max_issues)
+        self.issues = []
+        self.counts = Counter()
+
+    def add(self, severity, code, path, message, expected=None, actual=None):
+        self.counts[severity] += 1
+        if len(self.issues) < self.max_issues:
+            self.issues.append(DiffIssue(severity, code, path, message, json_value(expected), json_value(actual)))
+
+    @property
+    def equal(self):
+        return self.counts["difference"] == 0
+
+    def as_dict(self):
+        return {
+            "report_version": 1,
+            "command": "diff",
+            "left": self.left,
+            "right": self.right,
+            "equal": self.equal,
+            "counts": {name: int(self.counts[name]) for name in ("difference", "info")},
+            "issues": [asdict(issue) for issue in self.issues],
+            "details_truncated": sum(self.counts.values()) > len(self.issues),
+        }
+
+
+def diff_paths(left, right, *, ppm=None, atol=None, rtol=None, max_issues=100):
+    options = DiffOptions(ppm=ppm, atol=atol, rtol=rtol)
+    report = DiffReport(left, right, max_issues=max_issues)
+    with ComparableInput(left) as left_handle, ComparableInput(right) as right_handle:
+        compare_repairs(left_handle, "left", report)
+        compare_repairs(right_handle, "right", report)
+        compare_headers(left_handle, right_handle, report)
+        compare_entities(
+            list(left_handle.iter_spectra()),
+            list(right_handle.iter_spectra()),
+            SPECTRUM_KEYS,
+            "spectra",
+            report,
+            options,
+        )
+        compare_entities(
+            list(left_handle.iter_chromatograms()),
+            list(right_handle.iter_chromatograms()),
+            CHROMATOGRAM_KEYS,
+            "chromatograms",
+            report,
+            options,
+        )
+    return report
+
+
+class ComparableInput:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.temporary = None
+        self.handle = None
+
+    def __enter__(self):
+        if not self.path.exists():
+            raise FileNotFoundError(f"Input does not exist: {self.path}")
+        if is_mzml(self.path):
+            self.temporary = tempfile.TemporaryDirectory(prefix="mzduck-diff-")
+            converted = Path(self.temporary.name) / "input.mzduck"
+            convert_mzml_to_mzduck_v3(self.path, converted, compute_sha256=False)
+            self.handle = MzDuckFile.open(converted, read_only=True)
+        else:
+            self.handle = MzDuckFile.open(self.path, read_only=True)
+        return self.handle
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.handle is not None:
+            self.handle.close()
+        if self.temporary is not None:
+            self.temporary.cleanup()
+
+
+@dataclass(frozen=True)
+class DiffOptions:
+    ppm: float | None = None
+    atol: float | None = None
+    rtol: float | None = None
+
+    def __post_init__(self):
+        for name in ("ppm", "atol", "rtol"):
+            value = getattr(self, name)
+            if value is not None and (not math.isfinite(float(value)) or float(value) < 0):
+                raise ValueError(f"{name} must be a finite non-negative number")
+
+
+def is_mzml(path):
+    name = path.name.lower()
+    return name.endswith(".mzml") or name.endswith(".mzml.gz")
+
+
+def compare_repairs(handle, side, report):
+    count = int(handle.metadata().get("repair_count") or 0)
+    if count:
+        report.add("difference", "repair_present", side, f"{side} input contains {count} recorded repairs", 0, count)
+
+
+def compare_headers(left, right, report):
+    left_meta = left.metadata()
+    right_meta = right.metadata()
+    for key in ("run_id", "run_start_time"):
+        compare_value(left_meta.get(key), right_meta.get(key), f"header.{key}", report, DiffOptions())
+    for key in HEADER_KEYS:
+        expected = canonical_xml(left_meta.get(key))
+        actual = canonical_xml(right_meta.get(key))
+        if expected != actual:
+            report.add("difference", "header", f"header.{key}", "header XML differs")
+
+
+def canonical_xml(value):
+    if not value:
+        return None
+    try:
+        element = etree.fromstring(value.encode("utf-8"))
+    except (etree.XMLSyntaxError, UnicodeError):
+        return value
+    return etree.tostring(element, method="c14n", with_comments=False)
+
+
+def compare_entities(left, right, keys, path, report, options):
+    if len(left) != len(right):
+        report.add("difference", "entity_count", path, f"{path} count differs", len(left), len(right))
+    for index, (expected, actual) in enumerate(zip(left, right)):
+        expected = {key: expected.get(key) for key in keys}
+        actual = {key: actual.get(key) for key in keys}
+        compare_value(expected, actual, f"{path}[{index}]", report, options)
+
+
+def compare_value(expected, actual, path, report, options):
+    if isinstance(expected, np.ndarray) or isinstance(actual, np.ndarray):
+        compare_array_data(expected, actual, path, report, options)
+        return
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in sorted(set(expected) | set(actual)):
+            if key not in expected or key not in actual:
+                report.add("difference", "missing_field", f"{path}.{key}", "field is present on only one side", key in expected, key in actual)
+            else:
+                compare_value(expected[key], actual[key], f"{path}.{key}", report, options)
+        return
+    if isinstance(expected, list) and isinstance(actual, list):
+        terminal = path.rsplit(".", 1)[-1]
+        if terminal == "params":
+            compare_unordered(expected, actual, path, report, options, "parameter_order", parameter_signature)
+        elif terminal == "arrays":
+            compare_unordered(expected, actual, path, report, options, "array_order", array_signature)
+        else:
+            if len(expected) != len(actual):
+                report.add("difference", "list_length", path, "list length differs", len(expected), len(actual))
+            for index, (left_item, right_item) in enumerate(zip(expected, actual)):
+                compare_value(left_item, right_item, f"{path}[{index}]", report, options)
+        return
+    if numbers_equal(expected, actual, options):
+        return
+    if expected != actual:
+        report.add("difference", "value", path, "value differs", expected, actual)
+
+
+def compare_unordered(expected, actual, path, report, options, order_code, signature):
+    expected_order = [signature(item) for item in expected]
+    actual_order = [signature(item) for item in actual]
+    if Counter(expected_order) != Counter(actual_order):
+        report.add("difference", "content", path, "unordered content differs", expected_order, actual_order)
+        return
+    if expected_order != actual_order:
+        report.add("info", order_code, path, "content is equal but order differs")
+    expected_by_key = sorted(expected, key=lambda item: repr(stable_value(item)))
+    actual_by_key = sorted(actual, key=lambda item: repr(stable_value(item)))
+    for index, (left_item, right_item) in enumerate(zip(expected_by_key, actual_by_key)):
+        if order_code == "parameter_order":
+            left_item = normalized_parameter(left_item)
+            right_item = normalized_parameter(right_item)
+        compare_value(without_ordinal(left_item), without_ordinal(right_item), f"{path}[{index}]", report, options)
+
+
+def parameter_signature(value):
+    return stable_value(normalized_parameter(without_ordinal(value)))
+
+
+def normalized_parameter(value):
+    if not isinstance(value, dict):
+        return value
+    value = dict(value)
+    if value.get("cv_ref") == "PSI-MS":
+        value["cv_ref"] = "MS"
+    if "value" in value:
+        value["value"] = normalize_parameter_number(value["value"])
+        value.pop("value_type", None)
+    return value
+
+
+def array_signature(value):
+    if not isinstance(value, dict):
+        return stable_value(value)
+    return stable_value({key: value.get(key) for key in ("role", "accession", "name", "nonstandard_name", "dtype")})
+
+
+def without_ordinal(value):
+    if isinstance(value, dict):
+        return {key: item for key, item in value.items() if key != "ordinal"}
+    return value
+
+
+def normalize_parameter_number(value):
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float, np.integer, np.floating, str)):
+        try:
+            return str(Decimal(str(value)).normalize())
+        except InvalidOperation:
+            return str(value) if isinstance(value, str) else value
+    return value
+
+
+def stable_value(value):
+    if isinstance(value, dict):
+        return tuple((key, stable_value(item)) for key, item in sorted(value.items()) if key != "ordinal")
+    if isinstance(value, (list, tuple)):
+        return tuple(stable_value(item) for item in value)
+    if isinstance(value, np.ndarray):
+        return (str(value.dtype), tuple(value.tolist()))
+    if isinstance(value, bytes):
+        return ("bytes", value.hex())
+    return normalize_parameter_number(value)
+
+
+def compare_array_data(expected, actual, path, report, options):
+    expected = np.asarray(expected)
+    actual = np.asarray(actual)
+    if expected.dtype != actual.dtype:
+        report.add("difference", "array_dtype", path, "array dtype differs", str(expected.dtype), str(actual.dtype))
+        return
+    if expected.shape != actual.shape:
+        report.add("difference", "array_shape", path, "array shape differs", list(expected.shape), list(actual.shape))
+        return
+    if np.issubdtype(expected.dtype, np.floating) and any(value is not None for value in (options.ppm, options.atol, options.rtol)):
+        atol = float(options.atol or 0.0)
+        rtol = float(options.rtol or 0.0) + float(options.ppm or 0.0) * 1e-6
+        equal = np.isclose(expected, actual, atol=atol, rtol=rtol, equal_nan=True)
+    else:
+        equal = expected == actual
+        if np.issubdtype(expected.dtype, np.floating):
+            equal = equal | (np.isnan(expected) & np.isnan(actual))
+    if not bool(np.all(equal)):
+        mismatch = int(np.flatnonzero(~equal)[0])
+        report.add("difference", "array_value", f"{path}[{mismatch}]", "array value differs", expected.flat[mismatch], actual.flat[mismatch])
+
+
+def numbers_equal(expected, actual, options):
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return False
+    if not isinstance(expected, (int, float, np.integer, np.floating)) or not isinstance(actual, (int, float, np.integer, np.floating)):
+        return False
+    if expected == actual or (isinstance(expected, (float, np.floating)) and isinstance(actual, (float, np.floating)) and math.isnan(float(expected)) and math.isnan(float(actual))):
+        return True
+    if isinstance(expected, (int, np.integer)) or isinstance(actual, (int, np.integer)):
+        return False
+    if not any(value is not None for value in (options.ppm, options.atol, options.rtol)):
+        return False
+    tolerance = float(options.atol or 0.0) + (float(options.rtol or 0.0) + float(options.ppm or 0.0) * 1e-6) * abs(float(expected))
+    return abs(float(expected) - float(actual)) <= tolerance
+
+
+def json_value(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, bytes):
+        return value.hex()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, tuple):
+        return [json_value(item) for item in value]
+    if isinstance(value, list):
+        return [json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: json_value(item) for key, item in value.items()}
+    return value
+
+
+def format_diff_text(report):
+    data = report.as_dict()
+    lines = [
+        f"{data['left']} <> {data['right']}: {'equal' if data['equal'] else 'different'}",
+        "issues: " + ", ".join(f"{key}={value}" for key, value in data["counts"].items()),
+    ]
+    for issue in data["issues"]:
+        lines.append(f"{issue['severity']}: {issue['code']} at {issue['path']}: {issue['message']}")
+    if data["details_truncated"]:
+        lines.append("issue details truncated")
+    return "\n".join(lines)

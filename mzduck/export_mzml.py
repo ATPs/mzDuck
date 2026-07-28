@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import os
+import uuid
 import warnings
 from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
+from lxml import etree
 
 from .export_mgf import ensure_output_path
 from .reconstruction import promote_structural_scan_fields, reconstruct_text_field
@@ -77,6 +82,14 @@ def export_mzml(
     mz_precision=None,
     intensity_precision=None,
 ):
+    if schema_version(conn) == "3":
+        return export_mzml_v3(
+            conn,
+            output_path,
+            overwrite=overwrite,
+            mz_precision=mz_precision,
+            intensity_precision=intensity_precision,
+        )
     try:
         from psims.document import ReferentialIntegrityWarning
         from psims.mzml import MzMLWriter
@@ -196,6 +209,484 @@ def export_mzml(
         instrument_configuration_refs=instrument_configuration_refs,
     )
     return path
+
+
+def export_mzml_v3(conn, output_path, *, overwrite=False, mz_precision=None, intensity_precision=None):
+    output = Path(output_path)
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists: {output}")
+    if output.exists() and output.is_dir():
+        raise IsADirectoryError(f"Output is a directory: {output}")
+    if not output.parent.exists():
+        raise FileNotFoundError(f"Output directory does not exist: {output.parent}")
+    staging = output.with_name(f".{output.name}.staging.{uuid.uuid4().hex}")
+    try:
+        write_mzml_v3(conn, staging, mz_precision=mz_precision, intensity_precision=intensity_precision)
+        os.replace(staging, output)
+    except Exception:
+        staging.unlink(missing_ok=True)
+        raise
+    return output
+
+
+def write_mzml_v3(conn, path, *, mz_precision=None, intensity_precision=None):
+    try:
+        from psims.document import ReferentialIntegrityWarning
+        from psims.mzml import MzMLWriter
+    except ImportError as exc:
+        raise RuntimeError("psims is required for mzML export") from exc
+    from .file import get_chromatogram_v3, get_compact_spectrum_v3, get_spectrum_v3
+
+    metadata = dict(conn.execute("SELECT key, value FROM run_metadata").fetchall())
+    spectrum_table = "spectra" if table_exists(conn, "spectra") else "mgf" if table_exists(conn, "mgf") else None
+    spectrum_indices = conn.execute(f"SELECT spectrum_index FROM {spectrum_table} ORDER BY spectrum_index").fetchall() if spectrum_table else []
+    chromatogram_indices = conn.execute("SELECT chromatogram_index FROM chromatograms ORDER BY chromatogram_index").fetchall() if table_exists(conn, "chromatograms") else []
+    if not spectrum_indices and not chromatogram_indices:
+        raise ValueError("This mzDuck file does not contain exportable spectra or chromatograms")
+    if spectrum_table == "spectra":
+        spectra = [get_spectrum_v3(conn, row[0], metadata) for row in spectrum_indices]
+    else:
+        spectra = [canonicalize_compact_spectrum(get_compact_spectrum_v3(conn, row[0], metadata)) for row in spectrum_indices]
+    chromatograms = [get_chromatogram_v3(conn, row[0], metadata) for row in chromatogram_indices]
+    raw_plan = {"spectrum": {}, "chromatogram": {}}
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=ReferentialIntegrityWarning)
+        with path.open("wb") as stream:
+            with MzMLWriter(stream, close=False, missing_reference_is_error=False) as writer:
+                writer.register("Software", "mzduck")
+                writer.controlled_vocabularies()
+                writer.file_description(file_description_params_v3(spectra))
+                writer.software_list([writer.Software(version=metadata.get("mzduck_version") or "0.2.0", id="mzduck", params=["custom unreleased software tool", "python-psims"])])
+                writer.instrument_configuration_list([
+                    writer.InstrumentConfiguration(
+                        id="IC1",
+                        component_list=writer.ComponentList([
+                            writer.Source(params=["electrospray ionization"], order=1),
+                            writer.Analyzer(params=["quadrupole"], order=2),
+                            writer.Detector(params=["inductive detector"], order=3),
+                        ]),
+                    )
+                ])
+                writer.data_processing_list([
+                    writer.DataProcessing(
+                        processing_methods=[{"order": 0, "software_reference": "mzduck", "params": ["Conversion to mzML"]}],
+                        id="mzduck_processing",
+                    )
+                ])
+                with writer.run(id=metadata.get("run_id") or "mzduck_run"):
+                    if spectra:
+                        with writer.spectrum_list(count=len(spectra)):
+                            for record in spectra:
+                                write_spectrum_v3(writer, record, raw_plan, mz_precision, intensity_precision)
+                    if chromatograms:
+                        with writer.chromatogram_list(count=len(chromatograms)):
+                            for record in chromatograms:
+                                write_chromatogram_v3(writer, record, raw_plan)
+    restore_original_header_fragments(path, metadata)
+    patch_v3_xml(path, spectra, chromatograms, raw_plan)
+    return path
+
+
+def canonicalize_compact_spectrum(record):
+    mz = np.asarray(record["mz"])
+    intensity = np.asarray(record["intensity"])
+    dtype_name = lambda value: "f32" if value.dtype == np.float32 else "f64"
+    record = dict(record)
+    record["arrays"] = [
+        {"ordinal": 0, "role": "mz", "name": "m/z array", "accession": "MS:1000514", "dtype": dtype_name(mz), "data": mz, "params": [], "unit": {"accession": "MS:1000040", "name": "m/z", "cv_ref": "MS"}},
+        {"ordinal": 1, "role": "intensity", "name": "intensity array", "accession": "MS:1000515", "dtype": dtype_name(intensity), "data": intensity, "params": [], "unit": None},
+    ]
+    record["scans"] = [{"ordinal": 0, "start_time": record.get("rt"), "params": [], "scan_windows": []}]
+    if any(record.get(key) is not None for key in ("precursor_mz", "precursor_intensity", "precursor_charge")):
+        record["precursors"] = [{
+            "ordinal": 0,
+            "spectrum_ref": None,
+            "source_file_ref": None,
+            "external_spectrum_id": None,
+            "isolation_window": {"target_mz": record.get("precursor_mz"), "lower_offset": None, "upper_offset": None, "params": []},
+            "selected_ions": [{"ordinal": 0, "mz": record.get("precursor_mz"), "intensity": record.get("precursor_intensity"), "charge": record.get("precursor_charge"), "params": []}],
+            "activation": {"collision_energy": None, "params": []},
+            "params": [],
+        }]
+    return record
+
+
+def file_description_params_v3(spectra):
+    params = []
+    if any(record.get("ms_level") == 1 for record in spectra):
+        params.append("MS1 spectrum")
+    if any((record.get("ms_level") or 0) > 1 for record in spectra):
+        params.append("MSn spectrum")
+    return params or ["mass spectrum"]
+
+
+def write_spectrum_v3(writer, record, raw_plan, mz_precision, intensity_precision):
+    typed, raw = split_arrays(record["arrays"])
+    mz = first_role(typed, "mz")
+    intensity = first_role(typed, "intensity")
+    if mz is None or intensity is None:
+        raise ValueError(f"spectrum {record['spectrum_index']} lacks typed primary arrays")
+    mz_dtype = requested_dtype(mz, mz_precision, "m/z")
+    intensity_dtype = requested_dtype(intensity, intensity_precision, "intensity")
+    primary = {id(mz), id(intensity)}
+    other = [array for array in typed if id(array) not in primary]
+    other_arrays = [(array_type(array), np.asarray(array["data"])) for array in other]
+    encoding = {"m/z array": mz_dtype, "intensity array": intensity_dtype}
+    for array in other:
+        encoding[array_name(array)] = numpy_dtype(array["dtype"])
+    raw_plan["spectrum"][record.get("id") or f"spectrum={record['spectrum_index']}"] = {"typed": [mz, intensity, *other], "raw": raw}
+    first_scan = record.get("scans", [{}])[0] if record.get("scans") else {}
+    writer.write_spectrum(
+        mz_array=np.asarray(mz["data"], dtype=mz_dtype),
+        intensity_array=np.asarray(intensity["data"], dtype=intensity_dtype),
+        encoding=encoding,
+        other_arrays=other_arrays,
+        id=record.get("id") or f"spectrum={record['spectrum_index']}",
+        polarity=polarity_param(record.get("polarity")),
+        centroided=record.get("representation") != "profile",
+        precursor_information=[precursor_builder_v3(writer, precursor) for precursor in record.get("precursors", [])],
+        scan_start_time=(record.get("rt") / 60.0) if record.get("rt") is not None else None,
+        params=spectrum_params_v3(record),
+        scan_params=[param_to_psims(param) for param in first_scan.get("params", [])],
+        scan_window_list=[(item.get("lower_mz"), item.get("upper_mz")) for item in first_scan.get("scan_windows", [])],
+        instrument_configuration_id=first_scan.get("instrument_configuration_ref"),
+        intensity_unit=(intensity.get("unit") or {}).get("name"),
+    )
+
+
+def write_chromatogram_v3(writer, record, raw_plan):
+    typed, raw = split_arrays(record["arrays"])
+    time = first_role(typed, "time")
+    intensity = first_role(typed, "intensity")
+    if time is None or intensity is None:
+        raise ValueError(f"chromatogram {record['chromatogram_index']} lacks typed primary arrays")
+    primary = {id(time), id(intensity)}
+    other = [array for array in typed if id(array) not in primary]
+    encoding = {"time array": numpy_dtype(time["dtype"]), "intensity array": numpy_dtype(intensity["dtype"])}
+    for array in other:
+        encoding[array_name(array)] = numpy_dtype(array["dtype"])
+    raw_plan["chromatogram"][record.get("id") or f"chromatogram={record['chromatogram_index']}"] = {"typed": [time, intensity, *other], "raw": raw}
+    precursors = record.get("precursors", [])
+    writer.write_chromatogram(
+        time_array=np.asarray(time["data"]),
+        intensity_array=np.asarray(intensity["data"]),
+        id=record.get("id") or f"chromatogram={record['chromatogram_index']}",
+        chromatogram_type=array_type(record.get("type") or {"name": "selected ion current"}),
+        precursor_information=precursor_builder_v3(writer, precursors[0]) if precursors else None,
+        params=[param_to_psims(param) for param in record.get("params", [])],
+        encoding=encoding,
+        other_arrays=[(array_type(array), np.asarray(array["data"])) for array in other],
+        intensity_unit=(intensity.get("unit") or {}).get("name"),
+        time_unit="second",
+    )
+
+
+def split_arrays(arrays):
+    custom = {"raw", "ascii"}
+    return ([array for array in arrays if array["dtype"] not in custom], [array for array in arrays if array["dtype"] in custom])
+
+
+def first_role(arrays, role):
+    return next((array for array in arrays if array.get("role") == role), None)
+
+
+def requested_dtype(array, precision, label):
+    if precision is None:
+        return numpy_dtype(array["dtype"])
+    if int(precision) == 32:
+        return np.float32
+    if int(precision) == 64:
+        return np.float64
+    raise ValueError(f"{label} precision must be 32 or 64, got {precision!r}")
+
+
+def numpy_dtype(dtype):
+    try:
+        return {"f32": np.float32, "f64": np.float64, "i32": np.int32, "i64": np.int64, "ascii": np.uint8}[dtype]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported typed mzML array dtype: {dtype!r}") from exc
+
+
+def array_name(array):
+    return array.get("nonstandard_name") or array.get("name") or "non-standard data array"
+
+
+def array_type(array):
+    name = array_name(array)
+    result = {"name": name}
+    for source, target in (("accession", "accession"), ("cv_ref", "cv_ref")):
+        if array.get(source):
+            result[target] = array[source]
+    unit = array.get("unit") or {}
+    if unit.get("accession"):
+        result["unit_accession"] = unit["accession"]
+    if unit.get("name"):
+        result["unit_name"] = unit["name"]
+    return result
+
+
+def param_to_psims(param):
+    result = {"name": param.get("name") or param.get("accession")}
+    for key in ("accession", "cv_ref"):
+        if param.get(key):
+            result[key] = param[key]
+    if param.get("value") is not None:
+        result["value"] = param["value"]
+    unit = param.get("unit") or {}
+    if unit.get("accession"):
+        result["unit_accession"] = unit["accession"]
+    if unit.get("name"):
+        result["unit_name"] = unit["name"]
+    return result
+
+
+def precursor_builder_v3(writer, precursor):
+    from psims.mzml.writer import PrecursorBuilder
+
+    builder = PrecursorBuilder(
+        writer,
+        spectrum_reference=precursor.get("spectrum_ref"),
+        source_file_reference=precursor.get("source_file_ref"),
+        external_spectrum_id=precursor.get("external_spectrum_id"),
+    )
+    for param in precursor.get("params", []):
+        builder.add_param(param_to_psims(param))
+    isolation = precursor.get("isolation_window") or {}
+    if any(isolation.get(key) is not None for key in ("target_mz", "lower_offset", "upper_offset")) or isolation.get("params"):
+        target = builder.isolation_window(target=isolation.get("target_mz"), lower=isolation.get("lower_offset"), upper=isolation.get("upper_offset"))
+        for param in isolation.get("params", []):
+            target.add_param(param_to_psims(param))
+    for ion in precursor.get("selected_ions", []):
+        selected = builder.selected_ion(selected_ion_mz=ion.get("mz"), intensity=ion.get("intensity"), charge=ion.get("charge"))
+        for param in ion.get("params", []):
+            selected.add_param(param_to_psims(param))
+    activation = precursor.get("activation") or {}
+    if activation.get("collision_energy") is not None or activation.get("params"):
+        target = builder.activation()
+        if activation.get("collision_energy") is not None:
+            target.add_param({"name": "collision energy", "value": activation["collision_energy"]})
+        for param in activation.get("params", []):
+            target.add_param(param_to_psims(param))
+    return writer.prepare_precursor_information(builder)
+
+
+def spectrum_params_v3(record):
+    summary = record.get("summary") or {}
+    params = [{"ms level": int(record.get("ms_level") or 1)}]
+    for key, name in (("tic", "total ion current"), ("base_peak_mz", "base peak m/z"), ("base_peak_intensity", "base peak intensity"), ("lowest_mz", "lowest observed m/z"), ("highest_mz", "highest observed m/z")):
+        if summary.get(key) is not None:
+            params.append({"name": name, "value": summary[key]})
+    params.extend(param_to_psims(param) for param in record.get("params", []))
+    return params
+
+
+def patch_v3_xml(path, spectra, chromatograms, raw_plan):
+    from lxml import etree
+
+    parser = etree.XMLParser(remove_blank_text=False)
+    tree = etree.parse(str(path), parser)
+    root = tree.getroot()
+    mzml_root = mzml_document_root(root)
+    namespace = etree.QName(mzml_root.tag).namespace
+    spectrum_records = {record.get("id") or f"spectrum={record['spectrum_index']}": record for record in spectra}
+    chromatogram_records = {record.get("id") or f"chromatogram={record['chromatogram_index']}": record for record in chromatograms}
+    for element in mzml_root.iter(qname(namespace, "spectrum")):
+        record = spectrum_records.get(element.get("id"))
+        if record is None:
+            continue
+        replace_scan_list(element, record.get("scans", []), namespace)
+        merge_raw_arrays(element, raw_plan["spectrum"].get(element.get("id")), namespace)
+    for element in mzml_root.iter(qname(namespace, "chromatogram")):
+        record = chromatogram_records.get(element.get("id"))
+        if record is None:
+            continue
+        for old in list(element.findall(qname(namespace, "product"))):
+            element.remove(old)
+        binary_list = element.find(qname(namespace, "binaryDataArrayList"))
+        insertion = element.index(binary_list) if binary_list is not None else len(element)
+        for product in record.get("products", []):
+            element.insert(insertion, product_element(product, namespace))
+            insertion += 1
+        merge_raw_arrays(element, raw_plan["chromatogram"].get(element.get("id")), namespace)
+    tree.write(str(path), encoding="UTF-8", xml_declaration=True, pretty_print=False)
+
+
+def replace_scan_list(spectrum_element, scans, namespace):
+    scan_list = spectrum_element.find(qname(namespace, "scanList"))
+    if scan_list is None:
+        scan_list = etree.Element(qname(namespace, "scanList"))
+        binary_list = spectrum_element.find(qname(namespace, "binaryDataArrayList"))
+        spectrum_element.insert(spectrum_element.index(binary_list) if binary_list is not None else len(spectrum_element), scan_list)
+    for scan in list(scan_list.findall(qname(namespace, "scan"))):
+        scan_list.remove(scan)
+    scan_list.set("count", str(len(scans)))
+    for scan in scans:
+        scan_list.append(scan_element(scan, namespace))
+
+
+def scan_element(scan, namespace):
+    element = etree.Element(qname(namespace, "scan"))
+    for key, attribute in (("instrument_configuration_ref", "instrumentConfigurationRef"), ("source_file_ref", "sourceFileRef"), ("spectrum_ref", "spectrumRef"), ("external_spectrum_id", "externalSpectrumID")):
+        if scan.get(key) is not None:
+            element.set(attribute, str(scan[key]))
+    if scan.get("start_time") is not None:
+        element.append(cv_param(namespace, "MS:1000016", "scan start time", scan["start_time"], "UO:0000010", "second", "UO"))
+    if scan.get("filter_string") is not None:
+        element.append(cv_param(namespace, "MS:1000512", "filter string", scan["filter_string"]))
+    if scan.get("ion_injection_time") is not None:
+        element.append(cv_param(namespace, "MS:1000927", "ion injection time", scan["ion_injection_time"], "UO:0000028", "millisecond", "UO"))
+    if scan.get("preset_scan_configuration") is not None:
+        element.append(cv_param(namespace, "MS:1000616", "preset scan configuration", scan["preset_scan_configuration"]))
+    for param in scan.get("params", []):
+        element.append(param_element(namespace, param))
+    windows = scan.get("scan_windows", [])
+    if windows:
+        window_list = etree.SubElement(element, qname(namespace, "scanWindowList"), count=str(len(windows)))
+        for window in windows:
+            node = etree.SubElement(window_list, qname(namespace, "scanWindow"))
+            if window.get("lower_mz") is not None:
+                node.append(cv_param(namespace, "MS:1000501", "scan window lower limit", window["lower_mz"], "MS:1000040", "m/z", "MS"))
+            if window.get("upper_mz") is not None:
+                node.append(cv_param(namespace, "MS:1000500", "scan window upper limit", window["upper_mz"], "MS:1000040", "m/z", "MS"))
+            for param in window.get("params", []):
+                node.append(param_element(namespace, param))
+    return element
+
+
+def product_element(product, namespace):
+    element = etree.Element(qname(namespace, "product"))
+    isolation = product.get("isolation_window") or {}
+    if any(isolation.get(key) is not None for key in ("target_mz", "lower_offset", "upper_offset")):
+        window = etree.SubElement(element, qname(namespace, "isolationWindow"))
+        for key, accession, name in (
+            ("target_mz", "MS:1000827", "isolation window target m/z"),
+            ("lower_offset", "MS:1000828", "isolation window lower offset"),
+            ("upper_offset", "MS:1000829", "isolation window upper offset"),
+        ):
+            if isolation.get(key) is not None:
+                window.append(cv_param(namespace, accession, name, isolation[key], "MS:1000040", "m/z", "MS"))
+    for param in product.get("params", []):
+        element.append(param_element(namespace, param))
+    return element
+
+
+def merge_raw_arrays(entity, plan, namespace):
+    if not plan:
+        return
+    array_list = entity.find(qname(namespace, "binaryDataArrayList"))
+    if array_list is None:
+        array_list = etree.SubElement(entity, qname(namespace, "binaryDataArrayList"))
+    existing = list(array_list.findall(qname(namespace, "binaryDataArray")))
+    if len(existing) != len(plan["typed"]):
+        raise ValueError(f"typed binary array count changed while exporting {entity.get('id')!r}")
+    for array, node in zip(plan["typed"], existing):
+        type_param = next(
+            (
+                param for param in node.findall(qname(namespace, "cvParam"))
+                if param.get("accession") == array.get("accession")
+                or param.get("name") == array_name(array)
+            ),
+            None,
+        )
+        if type_param is not None:
+            unit = array.get("unit") or {}
+            for attribute in ("unitCvRef", "unitAccession", "unitName"):
+                type_param.attrib.pop(attribute, None)
+            if unit.get("cv_ref"):
+                type_param.set("unitCvRef", unit["cv_ref"])
+            if unit.get("accession"):
+                type_param.set("unitAccession", unit["accession"])
+            if unit.get("name"):
+                type_param.set("unitName", unit["name"])
+    ordered = [(array["ordinal"], node) for array, node in zip(plan["typed"], existing)]
+    ordered.extend((array["ordinal"], raw_array_element(array, namespace)) for array in plan["raw"])
+    for node in existing:
+        array_list.remove(node)
+    for _, node in sorted(ordered, key=lambda item: item[0]):
+        array_list.append(node)
+    array_list.set("count", str(len(ordered)))
+
+
+def raw_array_element(array, namespace):
+    payload = bytes(array["data"])
+    encoded = base64.b64encode(payload).decode("ascii")
+    raw = array.get("raw_encoding") or {}
+    element = etree.Element(qname(namespace, "binaryDataArray"), encodedLength=str(raw.get("encoded_length") or len(encoded)))
+    if array.get("data_processing_ref"):
+        element.set("dataProcessingRef", array["data_processing_ref"])
+    if array.get("accession") == "MS:1000786":
+        element.append(cv_param(namespace, "MS:1000786", array.get("name") or "non-standard data array", array.get("nonstandard_name")))
+    elif array.get("accession"):
+        unit = array.get("unit") or {}
+        element.append(cv_param(namespace, array["accession"], array.get("name") or array["accession"], None, unit.get("accession"), unit.get("name"), unit.get("cv_ref")))
+    else:
+        element.append(user_param(namespace, array.get("name") or "unknown binary array", array.get("nonstandard_name")))
+    if array.get("source_dtype_accession"):
+        element.append(cv_param(namespace, array["source_dtype_accession"], dtype_name(array["source_dtype_accession"])))
+    for accession in raw.get("compression", []):
+        element.append(cv_param(namespace, accession, compression_name(accession)))
+    for param in array.get("params", []):
+        element.append(param_element(namespace, param))
+    binary = etree.SubElement(element, qname(namespace, "binary"))
+    binary.text = encoded
+    return element
+
+
+def qname(namespace, local):
+    return f"{{{namespace}}}{local}" if namespace else local
+
+
+def cv_param(namespace, accession, name, value=None, unit_accession=None, unit_name=None, unit_cv_ref=None):
+    attributes = {"cvRef": accession.split(":", 1)[0], "accession": accession, "name": name}
+    if value is not None:
+        attributes["value"] = str(value)
+    if unit_accession:
+        attributes["unitAccession"] = unit_accession
+    if unit_name:
+        attributes["unitName"] = unit_name
+    if unit_cv_ref:
+        attributes["unitCvRef"] = unit_cv_ref
+    return etree.Element(qname(namespace, "cvParam"), **attributes)
+
+
+def user_param(namespace, name, value=None, value_type=None):
+    attributes = {"name": str(name)}
+    if value is not None:
+        attributes["value"] = str(value)
+    if value_type:
+        attributes["type"] = value_type
+    return etree.Element(qname(namespace, "userParam"), **attributes)
+
+
+def param_element(namespace, param):
+    unit = param.get("unit") or {}
+    if param.get("param_kind") == "cv" or param.get("kind") == "cv" or param.get("accession"):
+        return cv_param(namespace, param.get("accession") or "MS:1003275", param.get("name") or param.get("accession") or "unknown parameter", param.get("value"), unit.get("accession"), unit.get("name"), unit.get("cv_ref"))
+    return user_param(namespace, param.get("name") or "unknown parameter", param.get("value"), param.get("value_xsd_type"))
+
+
+def dtype_name(accession):
+    return {
+        "MS:1000521": "32-bit float",
+        "MS:1000523": "64-bit float",
+        "MS:1000519": "32-bit integer",
+        "MS:1000522": "64-bit integer",
+        "MS:1001479": "null-terminated ASCII string",
+    }.get(accession, accession)
+
+
+def compression_name(accession):
+    return {
+        "MS:1000576": "no compression",
+        "MS:1000574": "zlib compression",
+        "MS:1002312": "MS-Numpress linear prediction compression",
+        "MS:1002313": "MS-Numpress positive integer compression",
+        "MS:1002314": "MS-Numpress short logged float compression",
+        "MS:1002746": "MS-Numpress linear prediction compression followed by zlib compression",
+        "MS:1002747": "MS-Numpress positive integer compression followed by zlib compression",
+        "MS:1002748": "MS-Numpress short logged float compression followed by zlib compression",
+    }.get(accession, accession)
 
 
 def export_spectrum_count(conn):
@@ -757,6 +1248,7 @@ def restore_original_header_fragments(path, metadata, *, instrument_configuratio
     namespace = etree.QName(mzml_root.tag).namespace
 
     for tag_name, metadata_key in (
+        ("cvList", "cv_list_xml"),
         ("fileDescription", "file_description_xml"),
         ("referenceableParamGroupList", "referenceable_param_groups_xml"),
         ("softwareList", "software_list_xml"),

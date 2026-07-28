@@ -90,7 +90,6 @@ def tiny_mzml(tmp_path):
                             "mz": 445.34,
                             "intensity": 1200.0,
                             "charge": 2,
-                            "scan_id": "controllerType=0 controllerNumber=1 scan=0",
                             "activation": [
                                 "beam-type collision-induced dissociation",
                                 {"collision energy": 27.5},
@@ -366,7 +365,6 @@ def tiny_thermo_filter_mzml(tmp_path):
                             "mz": 445.34,
                             "intensity": 1200.0,
                             "charge": 2,
-                            "scan_id": "controllerType=0 controllerNumber=1 scan=0",
                             "activation": [
                                 "beam-type collision-induced dissociation",
                                 {"collision energy": 27.5},
@@ -477,7 +475,6 @@ def tiny_raw_filter_mzml(tmp_path):
                             "mz": 444.4,
                             "intensity": 111.0,
                             "charge": 2,
-                            "scan_id": "controllerType=0 controllerNumber=1 scan=0",
                             "activation": [
                                 "collision-induced dissociation",
                                 {"collision energy": 30.0},

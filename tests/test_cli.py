@@ -18,7 +18,7 @@ def test_cli_help_includes_examples_and_precision_flags(capsys):
     assert "input.mzML.gz" in captured.out
     assert "--parquet" in captured.out
     assert "mzml-mgf" in captured.out
-    assert "physical `mgf`" in captured.out
+    assert "physical MGF table" in captured.out
     assert "--mz64" in captured.out
     assert "--inten32" in captured.out
 
@@ -31,7 +31,9 @@ def test_convert_help_mentions_parquet_and_mode_split(capsys):
     captured = capsys.readouterr()
     assert "--parquet" in captured.out
     assert "--parquet-zip" in captured.out
-    assert "run_metadata plus physical mgf only" in captured.out
+    assert "--duckdb-compression" in captured.out
+    assert "--parquet-compression" in captured.out
+    assert "--issue-mode" in captured.out
 
 
 def test_mzml_mgf_help_mentions_self_describing_output(capsys):

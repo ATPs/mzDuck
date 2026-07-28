@@ -1,9 +1,11 @@
-"""mzDuck: DuckDB-backed storage for centroid mzML spectra."""
+"""mzDuck: DuckDB-backed storage for mzML spectra and chromatograms."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-from .file import MzDuckFile
+from .file import AmbiguousLookupError, MzDuckFile
 from .examples import example_data_path
+from .diff import diff_paths
+from .validation import validate_path
 
 
 def from_mzml(
@@ -12,8 +14,9 @@ def from_mzml(
     *,
     overwrite=False,
     batch_size=5000,
-    compression="zstd",
-    compression_level=6,
+    duckdb_compression="auto",
+    duckdb_compression_level=None,
+    index=(),
     index_scan=False,
     index_scan_number=False,
     compute_sha256=True,
@@ -23,6 +26,11 @@ def from_mzml(
     ms1_only=False,
     start_scan=None,
     end_scan=None,
+    start_index=None,
+    end_index=None,
+    no_chromatograms=False,
+    chromatograms_only=False,
+    issue_mode="warn",
 ):
     """Convert one mzML file into one mzDuck file."""
     return MzDuckFile.from_mzml(
@@ -30,8 +38,9 @@ def from_mzml(
         output_path,
         overwrite=overwrite,
         batch_size=batch_size,
-        compression=compression,
-        compression_level=compression_level,
+        duckdb_compression=duckdb_compression,
+        duckdb_compression_level=duckdb_compression_level,
+        index=index,
         index_scan=index_scan,
         index_scan_number=index_scan_number,
         compute_sha256=compute_sha256,
@@ -41,6 +50,11 @@ def from_mzml(
         ms1_only=ms1_only,
         start_scan=start_scan,
         end_scan=end_scan,
+        start_index=start_index,
+        end_index=end_index,
+        no_chromatograms=no_chromatograms,
+        chromatograms_only=chromatograms_only,
+        issue_mode=issue_mode,
     )
 
 
@@ -73,10 +87,13 @@ def to_mzml(mzduck_path, output_path, *, mz_precision=None, intensity_precision=
 
 __all__ = [
     "MzDuckFile",
+    "AmbiguousLookupError",
     "__version__",
     "example_data_path",
+    "diff_paths",
     "from_mzml",
     "open",
     "to_mgf",
     "to_mzml",
+    "validate_path",
 ]

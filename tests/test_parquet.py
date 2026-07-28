@@ -45,9 +45,11 @@ def test_cli_convert_parquet_directory_omits_empty_tables(tiny_mzml, tmp_path):
     ) == 0
 
     members = {path.name for path in output.iterdir()}
-    assert members == {"run_metadata.parquet", "mgf.parquet", "ms2_spectra.parquet"}
+    assert "mzduck_manifest.json" in members
+    assert {"run_metadata.parquet", "spectra.parquet", "spectrum_data.parquet", "import_issues.parquet"} <= members
+    assert "chromatograms.parquet" not in members
     assert parquet_scalar(
-        output / "mgf.parquet",
+        output / "spectra.parquet",
         "SELECT COUNT(*) FROM read_parquet('{path}')",
     ) == 2
     assert parquet_scalar(
@@ -75,17 +77,18 @@ def test_cli_convert_parquet_zip_uses_stored_members(tiny_mzml, tmp_path):
 
     with zipfile.ZipFile(output) as archive:
         members = {info.filename for info in archive.infolist()}
-        assert members == {"run_metadata.parquet", "mgf.parquet", "ms2_spectra.parquet"}
+        assert "mzduck_manifest.json" in members
+        assert {"run_metadata.parquet", "spectra.parquet", "spectrum_data.parquet"} <= members
         assert all(info.compress_type == zipfile.ZIP_STORED for info in archive.infolist())
-        archive.extract("mgf.parquet", path=tmp_path)
+        archive.extract("spectra.parquet", path=tmp_path)
 
     assert parquet_scalar(
-        tmp_path / "mgf.parquet",
+        tmp_path / "spectra.parquet",
         "SELECT COUNT(*) FROM read_parquet('{path}')",
     ) == 2
 
 
-def test_parquet_keeps_non_empty_override_tables(tiny_raw_filter_mzml, tmp_path):
+def test_parquet_keeps_raw_filter_scan_values(tiny_raw_filter_mzml, tmp_path):
     output = tmp_path / "raw-filter-parquet"
 
     assert main(
@@ -103,15 +106,10 @@ def test_parquet_keeps_non_empty_override_tables(tiny_raw_filter_mzml, tmp_path)
     ) == 0
 
     members = {path.name for path in output.iterdir()}
-    assert members == {
-        "run_metadata.parquet",
-        "mgf.parquet",
-        "ms2_spectra.parquet",
-        "spectrum_text_overrides.parquet",
-    }
+    assert "scans.parquet" in members
     assert parquet_scalar(
-        output / "spectrum_text_overrides.parquet",
-        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE field_name = 'filter_string'",
+        output / "scans.parquet",
+        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE filter_string_override = 'CUSTOM FILTER STRING'",
     ) == 1
 
 
@@ -197,7 +195,7 @@ def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_pat
     ) == "window"
 
 
-def test_cli_mzml_mgf_skips_invalid_precursor_charge(
+def test_cli_mzml_mgf_keeps_invalid_charge_spectrum_with_null_charge(
     tiny_invalid_charge_mzml, tmp_path, capsys
 ):
     output = tmp_path / "tiny-invalid.mgf.parquet"
@@ -212,19 +210,18 @@ def test_cli_mzml_mgf_skips_invalid_precursor_charge(
             "--batch-size",
             "1",
         ]
-    ) == 0
+    ) == 1
 
     captured = capsys.readouterr()
-    assert "skipping spectrum 0 (scan 1)" in captured.err
-    assert "precursor charge 1294941225 is out of range" in captured.err
+    assert "charge state 1294941225 is outside the supported physical range" in captured.err
     assert parquet_scalar(
         output,
         "SELECT COUNT(*) FROM read_parquet('{path}')",
-    ) == 1
+    ) == 2
     assert parquet_scalar(
         output,
-        "SELECT scan_number FROM read_parquet('{path}')",
-    ) == 2
+        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE scan_number=1 AND precursor_charge IS NULL",
+    ) == 1
 
 
 def test_cli_mzml_mgf_fails_when_selected_scans_have_no_ms2(

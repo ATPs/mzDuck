@@ -1,6 +1,6 @@
 # mzDuck
 
-mzDuck is a DuckDB-backed storage format, command-line tool, and Python package for centroid mzML data.
+mzDuck is a DuckDB-backed storage format, command-line tool, and Python package for mzML data.
 It converts `.mzML` and `.mzML.gz` files into a compact relational container that is easy to query with SQL, easy to export to MGF, and able to round-trip back to semantic mzML.
 
 The project is intentionally practical: a single-file primary container, a Python-first install story, direct DuckDB access, sparse exact metadata fallbacks, and export paths that match common downstream workflows.
@@ -9,10 +9,10 @@ The project is intentionally practical: a single-file primary container, a Pytho
 
 - Single-file primary container: the default output is one DuckDB-backed `.mzduck` file.
 - Python package and CLI: install with `pip`, run `mzduck ...`, or `import mzduck` directly.
-- SQL-native workflow: open the file in DuckDB and query real tables such as `mgf` and `ms2_spectra`.
-- Focused scope: designed for centroid mzML conversion, inspection, export, and analysis.
+- SQL-native workflow: query normalized spectrum, scan, precursor, chromatogram, parameter, and array relations directly.
+- High-fidelity scope: schema v3 supports centroid/profile spectra, mixed polarity, chromatograms, one-to-many structures, and arbitrary binary arrays.
 - Practical round-trip story: export MGF or semantic mzML from the same stored file.
-- Compact storage: v2 uses sparse exact text fallbacks, structure-aware metadata reconstruction, and a compact-copy final write step to keep files small.
+- Compact storage: v3 interns repeated definitions, uses exact-or-rule text reconstruction, and keeps a dedicated physical MGF-compact profile.
 
 ## mzDuck vs mzPeak
 
@@ -20,22 +20,22 @@ The project is intentionally practical: a single-file primary container, a Pytho
 
 | If you care most about... | Why `mzDuck` is often the better fit |
 | --- | --- |
-| A simple end-user workflow | `mzDuck` is built around one direct task: convert centroid mzML into a compact, queryable file and export it again when needed. |
+| A simple end-user workflow | `mzDuck` is built around one direct task: convert mzML into a compact, queryable file and export it again when needed. |
 | Python-first usage | `mzDuck` installs and imports as a normal Python package, with a small public API and a matching CLI. |
 | A single-file queryable container | The default output is one DuckDB file instead of an archive containing multiple member files. |
-| Straightforward SQL analysis | The MS2 payload lives in a physical `mgf` table, so common precursor/fragment workflows map cleanly to SQL. |
+| Straightforward SQL analysis | The full profile exposes `mgf` as a compatibility view; the compact profile stores it as a physical table. |
 | MGF-oriented downstream work | `mzDuck` has an explicit MGF-native contract, MGF export, and a single-file self-describing `*.mgf.parquet` mode. |
-| Centroid mzML fidelity with minimal duplication | Run-level templates plus sparse exact overrides avoid storing repetitive text fields row-by-row. |
+| mzML fidelity with minimal duplication | Run-level templates plus sparse exact overrides avoid storing repetitive text fields row-by-row. |
 | Fewer user-facing encoding decisions | `mzDuck` hides most storage-layout complexity behind a small set of modes and defaults. |
 
-Use `mzDuck` when you want a practical centroid mzML container for Python, SQL, and export workflows.
+Use `mzDuck` when you want a practical mzML analysis container for Python, SQL, and export workflows.
 Use `mzPeak` when you need the broader format R&D surface, profile/chromatogram work, or the Rust-centered ecosystem.
 
 ## Current Scope
 
 `mzDuck` currently targets:
 
-- centroid `.mzML` and `.mzML.gz` input
+- centroid or profile `.mzML` and `.mzML.gz` input, including mixed-polarity runs and chromatograms
 - one input run per command invocation
 - DuckDB-backed `.mzduck` as the primary container
 - optional Parquet directory and Parquet ZIP exports of physical relations
@@ -45,7 +45,7 @@ Use `mzPeak` when you need the broader format R&D surface, profile/chromatogram 
 Important scope notes:
 
 - exported mzML is intended to be semantically faithful, not byte-identical XML
-- `MzDuckFile.open()` supports DuckDB `.mzduck` files, not Parquet containers
+- `MzDuckFile.open()` supports DuckDB, Parquet directories, and Parquet ZIP containers
 - `--ms2-mgf-only` preserves the MGF-native contract only, not the full mzML detail layer
 
 ## Installation
@@ -87,7 +87,7 @@ python -m mzduck --help
 The public top-level API is:
 
 ```python
-from mzduck import MzDuckFile, example_data_path, from_mzml, open, to_mgf, to_mzml
+from mzduck import MzDuckFile, diff_paths, from_mzml, validate_path
 ```
 
 ### Convert and inspect from Python
@@ -123,10 +123,10 @@ with MzDuckFile.open("output.mzduck") as db:
 
     rows = db.query(
         """
-        SELECT scan_number, rt, precursor_mz, precursor_charge
+        SELECT scan_number, rt_seconds, precursor_mz, precursor_charge
         FROM mgf
         WHERE precursor_mz BETWEEN ? AND ?
-        ORDER BY rt
+        ORDER BY rt_seconds
         """,
         [440.0, 450.0],
     ).fetchall()
@@ -176,19 +176,21 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 
 ## Command Overview
 
-`mzduck` provides five subcommands:
+`mzduck` provides seven subcommands:
 
-- `convert`: convert one centroid mzML file into `.mzduck`, Parquet directory, or Parquet ZIP
-- `mzml-mgf`: convert one centroid mzML file into one self-describing `*.mgf.parquet`
+- `convert`: convert one mzML file into `.mzduck`, Parquet directory, or Parquet ZIP
+- `mzml-mgf`: convert one mzML file into one self-describing `*.mgf.parquet`
 - `export-mgf`: export `.mzduck` or self-describing `*.mgf.parquet` to `.mgf`
 - `export-mzml`: export `.mzduck` back to semantic `.mzML`
 - `inspect`: print a summary of a `.mzduck` file
+- `validate`: validate schema, content relations, issues, manifest, and checksums
+- `diff`: semantically compare mzML or mzDuck inputs
 
 ## Command Reference
 
 ### `mzduck convert`
 
-Convert one centroid `.mzML` or `.mzML.gz` file into a compact `.mzduck` file or a Parquet-based container.
+Convert one `.mzML` or `.mzML.gz` file into a `.mzduck` file or a Parquet-based container.
 
 ```bash
 mzduck convert input.mzML.gz -o output.mzduck --overwrite
@@ -211,24 +213,31 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 
 | Parameter | Meaning |
 | --- | --- |
-| `input.mzML[.gz]` | Input centroid mzML file. `.mzML` and `.mzML.gz` are supported. |
+| `input.mzML[.gz]` | Input mzML file. `.mzML` and `.mzML.gz` are supported. |
 | `output` | Positional output path. Use this or `-o/--out`. |
 | `-o, --out` | Named output path. Use this or the positional output path. |
 | `--overwrite` | Replace an existing output file or folder. |
 | `--batch-size` | Number of spectra inserted per batch. Larger values may improve throughput; smaller values may reduce peak memory. Default: `5000`. |
 | `--no-sha256` | Skip SHA-256 hashing of the source file in provenance metadata. |
-| `--compression {zstd,auto,uncompressed}` | Compression policy for DuckDB output and Parquet members. Default: `zstd`. |
-| `--compression-level` | Requested Zstandard compression level when `zstd` is used. Default: `6`. |
-| `--index-scan` | Create `idx_mgf_scan_number` on `mgf(scan_number)` for faster exact scan lookup. |
+| `--duckdb-compression {auto,zstd,uncompressed}` | DuckDB compression policy. Default: `auto`. |
+| `--duckdb-compression-level` | Optional DuckDB Zstandard level. |
+| `--parquet-compression {zstd,uncompressed}` | Parquet compression policy. Default: `zstd`. |
+| `--parquet-compression-level` | Parquet Zstandard level. Default: `6`. |
+| `--index {spectrum,scan,id}` | Create an index; repeat for multiple targets. |
+| `--issue-mode {warn,strict,repair}` | Select content-error handling. Default: `warn`. |
+| `--index-scan` | Create the scan-number index. |
 | `--index-scan-number` | Deprecated alias for `--index-scan`. |
 | `--parquet` | Write one Parquet file per physical relation into an output directory instead of a `.mzduck` file. |
 | `--parquet-zip` | Write the same physical Parquet members into one ZIP archive with no ZIP-level compression. |
 | `--ms2-mgf-only` | Keep only `run_metadata` and the physical `mgf` table. This is the smallest MS2-focused mode. |
 | `--no-ms1` | Skip MS1 spectra in the default mode. |
-| `--ms2-only` | Keep `run_metadata`, `mgf`, `ms2_spectra`, and any non-empty fallback tables. |
-| `--ms1-only` | Keep only `run_metadata` and `ms1_spectra`. |
+| `--ms2-only` | Keep only MS2 spectra in the full normalized layout. |
+| `--ms1-only` | Keep only MS1 spectra in the full normalized layout. |
 | `--start-scan` | Inclusive lower `scan_number` bound for subsetting. |
 | `--end-scan` | Inclusive upper `scan_number` bound for subsetting. |
+| `--start-index`, `--end-index` | Inclusive source-index bounds. |
+| `--no-chromatograms` | Exclude chromatograms in the default mode. |
+| `--chromatograms-only` | Exclude spectra and keep chromatograms. |
 
 #### Notes
 
@@ -237,11 +246,11 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 - `--ms2-mgf-only`, `--ms2-only`, and `--ms1-only` are mutually exclusive.
 - `--no-ms1` cannot be combined with `--ms1-only`.
 - `--start-scan` cannot be greater than `--end-scan`.
-- In default mode, `mzDuck` keeps `run_metadata`, `mgf`, `ms2_spectra`, MS1 when present, higher MSn tables when present, and non-empty fallback tables.
+- In the full profile, `mgf` is a derived compatibility view over normalized v3 relations.
 
 ### `mzduck mzml-mgf`
 
-Convert one centroid `.mzML` or `.mzML.gz` file into one self-describing `*.mgf.parquet` file for MGF-style downstream processing.
+Convert one `.mzML` or `.mzML.gz` file into one self-describing `*.mgf.parquet` file for MGF-style downstream processing.
 
 ```bash
 mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
@@ -251,13 +260,13 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 
 | Parameter | Meaning |
 | --- | --- |
-| `input.mzML[.gz]` | Input centroid mzML file. |
+| `input.mzML[.gz]` | Input mzML file. |
 | `output.mgf.parquet` | Positional output path. Use this or `-o/--out`. |
 | `-o, --out` | Named output path. Use this or the positional output path. |
 | `--overwrite` | Replace an existing output file. |
 | `--batch-size` | Number of spectra inserted per batch. Default: `5000`. |
-| `--compression {zstd,auto,uncompressed}` | Compression policy for the Parquet file. Default: `zstd`. |
-| `--compression-level` | Requested Zstandard compression level when `zstd` is used. Default: `6`. |
+| `--parquet-compression {zstd,uncompressed}` | Compression policy for the Parquet file. Default: `zstd`. |
+| `--parquet-compression-level` | Requested Zstandard compression level. Default: `6`. |
 | `--start-scan` | Inclusive lower `scan_number` bound. |
 | `--end-scan` | Inclusive upper `scan_number` bound. |
 
@@ -348,22 +357,9 @@ mzduck inspect input.mzduck --json
 
 ## Storage Model
 
-The v2 layout is centered on a small number of physical relations:
+Schema v3 separates spectra and primary arrays, scans and windows, chromatograms and arrays, shared precursors/selected ions/products, interned array definitions, auxiliary arrays, typed parameters, and structured import issues. Full DuckDB files expose `mgf` as a view. `--ms2-mgf-only` stores a physical `mgf` table plus metadata and issues.
 
-- `run_metadata`: provenance, templates, encoder policy, counts, table registry, `container_format`, and `source_compression`
-- `mgf`: the physical MS2 payload table with scan number, source order, RT, precursor payload, and peak arrays
-- `ms2_spectra`: a detail-only MS2 table keyed by `scan_number`
-- `ms1_spectra`: physical MS1 spectra when MS1 is included
-- `ms3_spectra`, `ms4_spectra`, ...: higher-order MSn tables when present
-- `spectrum_text_overrides`: sparse exact fallbacks for `native_id`, `spectrum_ref`, and `filter_string`
-- `spectrum_extra_params`: unmapped mzML parameters that still need exact preservation
-
-Important v2 behavior:
-
-- `mgf` is a real stored table, not a compatibility view
-- `ms2_spectra` no longer duplicates RT, precursor payload, or peak arrays
-- `TITLE` is derived, not stored as `mgf.title`
-- empty optional tables are dropped before the final `.mzduck` file is written
+Parquet containers include a checksummed `mzduck_manifest.json` and omit empty optional relations. See [design/design.md](design/design.md) for the complete relation and compatibility contract.
 
 ## Reconstruction Model
 
@@ -371,16 +367,19 @@ Important v2 behavior:
 
 ### `TITLE`
 
-`TITLE` is always derived as:
+`TITLE` uses a unique scan number when one exists; otherwise it uses the dense
+`spectrum_index` so duplicate or missing scan numbers remain unambiguous:
 
 ```text
-{mgf_title_source}.{scan_number}.{scan_number}.{precursor_charge}
+{mgf_title_source}.{number}.{number}.{precursor_charge}
 ```
 
 ### `native_id` and `spectrum_ref`
 
 If all selected spectra match one exact run-level template, the template is stored once in `run_metadata`.
-If not, `mzDuck` stores only the exact exception rows in `spectrum_text_overrides`.
+If not, `mzDuck` stores exact spectrum IDs in `spectra.native_id_override`.
+Precursor references use `precursors.precursor_spectrum_index` when they resolve
+uniquely and `precursors.spectrum_ref_override` as the exact fallback.
 
 ### `filter_string`
 
@@ -403,13 +402,22 @@ ORDER BY source_index;
 ```sql
 SELECT
   m.scan_number,
-  m.rt,
+  m.rt_seconds,
   m.precursor_mz,
-  d.precursor_scan_number,
-  d.collision_energy,
-  d.activation_type
+  p.precursor_spectrum_index,
+  p.collision_energy,
+  i.mz AS selected_ion_mz,
+  i.charge
 FROM mgf AS m
-LEFT JOIN ms2_spectra AS d USING (scan_number)
+LEFT JOIN precursors AS p
+  ON p.owner_kind = 1
+ AND p.owner_index = m.spectrum_index
+ AND p.precursor_ordinal = 0
+LEFT JOIN selected_ions AS i
+  ON i.owner_kind = p.owner_kind
+ AND i.owner_index = p.owner_index
+ AND i.precursor_ordinal = p.precursor_ordinal
+ AND i.ion_ordinal = 0
 ORDER BY m.source_index;
 ```
 
@@ -432,12 +440,17 @@ ORDER BY rt;
 ### Find stored exact text fallbacks
 
 ```sql
-SELECT scan_number, field_name, value
-FROM spectrum_text_overrides
-ORDER BY scan_number, field_name;
+SELECT s.spectrum_index, s.native_id_override, sc.filter_string_override
+FROM spectra AS s
+LEFT JOIN scans AS sc
+  ON sc.spectrum_index = s.spectrum_index
+ AND sc.scan_ordinal = 0
+WHERE s.native_id_override IS NOT NULL
+   OR sc.filter_string_override IS NOT NULL
+ORDER BY s.spectrum_index;
 ```
 
-## Size Notes
+## Historical Size Notes
 
 Internal validation during v2 development used representative public PRIDE data, including accession `PXD010154`.
 On one benchmark file, a `408.44 MiB` mzML converted to a `90.26 MiB` v2 `.mzduck`, compared with `83.26 MiB` for the matching `mzMLb` file.
@@ -452,9 +465,8 @@ Across a fixed 10-file `.mzML.gz` validation set, default DuckDB output averaged
 
 ## Limitations
 
-- current import support is intentionally focused on centroid mzML
-- the public API is centered on `.mzduck` as the primary container
-- Parquet container outputs expose physical relations only; they do not recreate DuckDB-only convenience behavior
+- schema-v2 files are read-only compatibility inputs; new writes are schema v3
+- Parquet-backed handles are read-only
 - `mzduck export-mzml` aims for semantic fidelity, not source XML identity
 
 ## License

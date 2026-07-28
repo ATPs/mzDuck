@@ -1,307 +1,118 @@
-# mzDuck Usage Guide
+# mzDuck usage guide
 
-This guide uses the bundled tiny example data:
+The bundled `tiny.mzML` contains two MS2 spectra and five peaks. `tiny.mzduck` is its current schema-v3 conversion; `tiny-v2.mzduck` is retained only for reader compatibility tests.
 
-```text
-mzduck/example_data/tiny.mzML
-mzduck/example_data/tiny.mzduck
-mzduck/example_data/tiny.mgf
-```
-
-The tiny example is a v2 DuckDB-backed `.mzduck` file with two centroid MS2
-spectra and five total peaks. It is intentionally small so examples run
-quickly and the stored arrays can be inspected by eye.
-
-## Install
-
-From the repository root:
+## Convert
 
 ```bash
-python -m pip install -e .
+mzduck convert input.mzML.gz -o output.mzduck --overwrite
 ```
 
-After installation, either of these should work:
+DuckDB defaults to automatic native compression. Parquet has its own options:
 
 ```bash
-mzduck --help
-python -m mzduck --help
+mzduck convert input.mzML -o output.zstd.mzduck \
+  --duckdb-compression zstd --duckdb-compression-level 6 --overwrite
+
+mzduck convert input.mzML.gz -o parquet-dir \
+  --parquet --parquet-compression zstd --parquet-compression-level 6 --overwrite
+
+mzduck convert input.mzML.gz -o parquet.zip --parquet-zip --overwrite
 ```
 
-## Convert mzML to mzDuck
-
-Default DuckDB output:
+Content handling is explicit:
 
 ```bash
-mzduck convert \
-  mzduck/example_data/tiny.mzML \
-  -o /tmp/tiny.mzduck \
-  --overwrite \
-  --no-sha256 \
-  --compression zstd
+mzduck convert input.mzML -o warn.mzduck --issue-mode warn
+mzduck convert input.mzML -o strict.mzduck --issue-mode strict
+mzduck convert input.mzML -o repaired.mzduck --issue-mode repair
 ```
 
-Gzipped mzML input is supported too:
+Warn mode retains recoverable content and writes structured issues, but returns exit code 1 if unresolved errors remain. Repair mode applies only deterministic lossless structural repairs. Strict mode stops at the first unresolved error.
+
+## Select data and indexes
 
 ```bash
-mzduck convert \
-  input.mzML.gz \
-  -o /tmp/tiny-from-gzip.mzduck \
-  --overwrite
+# MGF-native physical table only.
+mzduck convert input.mzML -o compact.mzduck --ms2-mgf-only --overwrite
+
+# Full normalized layout restricted by MS level or source/scan range.
+mzduck convert input.mzML -o ms2.mzduck --ms2-only --overwrite
+mzduck convert input.mzML -o subset.mzduck --start-index 100 --end-index 999 --overwrite
+mzduck convert input.mzML -o scan-window.mzduck --start-scan 500 --end-scan 1000 --overwrite
+
+# Spectrum-only or chromatogram-only selection.
+mzduck convert input.mzML -o spectra.mzduck --no-chromatograms --overwrite
+mzduck convert input.mzML -o chromatograms.mzduck --chromatograms-only --overwrite
+
+# Repeat --index for multiple DuckDB indexes.
+mzduck convert input.mzML -o indexed.mzduck --index spectrum --index scan --index id --overwrite
 ```
 
-Commands that write files accept either a positional output path or `-o/--out`:
+## Inspect, validate, and compare
 
 ```bash
-mzduck convert mzduck/example_data/tiny.mzML /tmp/tiny.mzduck --overwrite
-mzduck convert mzduck/example_data/tiny.mzML --out /tmp/tiny.mzduck --overwrite
+mzduck inspect output.mzduck --json
+mzduck validate output.mzduck
+mzduck validate parquet.zip --json
+mzduck diff input.mzML output.mzduck
+mzduck diff left.mzduck right.mzduck --ppm 5 --atol 1e-8 --json
 ```
 
-Inspect the result:
+Validation checks dense identities and ordinals, references, array/parameter unions, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
 
-```bash
-mzduck inspect /tmp/tiny.mzduck --json
-```
-
-Expected key values for the bundled tiny example:
-
-```json
-{
-  "schema_version": "2",
-  "container_format": "duckdb",
-  "spectrum_count": 2,
-  "peak_count": 5
-}
-```
-
-## Storage Model
-
-Default v2 conversion stores:
-
-- `run_metadata`
-- `mgf`
-- `ms2_spectra`
-- `ms1_spectra` when the input includes MS1 and MS1 is not disabled
-- higher `msN_spectra` tables when present
-- non-empty `spectrum_text_overrides`
-- non-empty `spectrum_extra_params`
-
-Important v2 behavior:
-
-- `mgf` is a physical MS2 payload table, not a derived view
-- `ms2_spectra` is detail-only and keyed by `scan_number`
-- `TITLE` is derived and is not stored as `mgf.title`
-- empty optional tables are omitted from the final `.mzduck` file
-
-## Table Modes
-
-Mode examples:
-
-```bash
-# Only run_metadata plus the MGF-native MS2 payload.
-mzduck convert input.mzML -o /tmp/ms2-mgf-only.mzduck --ms2-mgf-only --overwrite
-
-# Keep MS2 payload and the richer MS2 detail table, skip other MS levels.
-mzduck convert input.withMS1.mzML -o /tmp/ms2-only.mzduck --ms2-only --overwrite
-
-# Keep only MS1 spectra and MS1 peak arrays.
-mzduck convert input.withMS1.mzML -o /tmp/ms1-only.mzduck --ms1-only --overwrite
-
-# Default mode, but skip MS1 spectra.
-mzduck convert input.withMS1.mzML -o /tmp/no-ms1.mzduck --no-ms1 --overwrite
-
-# Inclusive scan-number subset.
-mzduck convert input.mzML -o /tmp/window.mzduck --start-scan 1000 --end-scan 2000 --overwrite
-
-# Index exact scan-number lookups on the physical mgf table.
-mzduck convert input.mzML -o /tmp/indexed.mzduck --index-scan --overwrite
-```
-
-## Alternate Containers
-
-Parquet folder:
-
-```bash
-mzduck convert input.mzML.gz -o /tmp/out-parquet --parquet --overwrite
-```
-
-Parquet zip:
-
-```bash
-mzduck convert input.mzML.gz -o /tmp/out.parquet.zip --parquet-zip --overwrite
-```
-
-These modes write the same physical relations as the DuckDB output for the
-selected mode, omit empty optional tables, and leave `MzDuckFile.open()`
-reserved for DuckDB `.mzduck` files.
-
-Single-file MGF parquet:
-
-```bash
-mzduck mzml-mgf input.mzML.gz -o /tmp/out.mgf.parquet --overwrite
-mzduck export-mgf /tmp/out.mgf.parquet -o /tmp/out.mgf --overwrite
-```
-
-This command is different from `mzduck convert --parquet`:
-
-- it writes one parquet file, not a parquet container
-- it keeps the MGF payload columns and adds derived `title`, `rt_unit`, and
-  `rt_seconds`
-- `title` stores only the file-name title source, not the full per-spectrum
-  TITLE
-- the output can be converted later with `export-mgf`
-- it is intended for standalone downstream MGF-style processing
-
-## Reconstructed Fields
-
-`MzDuckFile.get_spectrum()`, `export-mgf`, and `export-mzml` reconstruct some
-text fields instead of storing them row-by-row when an exact run-level rule is
-available:
-
-- `TITLE` is derived from the run metadata template plus scan number and charge
-- `native_id` can use `native_id_template`
-- `spectrum_ref` can use `spectrum_ref_template`
-- `filter_string` uses exact per-run encoder detection and falls back to raw
-  stored strings when no exact rule exists
-
-If any row does not fit the run-level rule exactly, mzDuck stores only the
-exception rows in `spectrum_text_overrides`.
-
-## Export mzDuck to MGF
-
-```bash
-mzduck export-mgf /tmp/tiny.mzduck -o /tmp/tiny.mgf --overwrite
-mzduck export-mgf /tmp/out.mgf.parquet -o /tmp/from-parquet.mgf --overwrite
-```
-
-The MGF output contains one `BEGIN IONS` block per MS2 spectrum. `TITLE` is
-always derived during export. For self-describing `*.mgf.parquet` input,
-`export-mgf` reconstructs the full per-spectrum `TITLE` from the stored
-`title` source plus `scan_number` and charge.
-
-## Export mzDuck to mzML
-
-```bash
-mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.roundtrip.mzML --overwrite
-```
-
-The mzML output is a semantic round-trip written through `psims`. It is not
-expected to be byte-identical to the original mzML XML.
-
-Precision flags control the mzML binary array value types:
-
-```bash
-# Both m/z and intensity arrays as 32-bit floats.
-mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.32.mzML --32 --overwrite
-
-# Both arrays as 64-bit floats.
-mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.64.mzML --64 --overwrite
-
-# Per-array control.
-mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.mz64-int32.mzML --mz64 --inten32 --overwrite
-
-# Mixed precision in the other direction.
-mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.mz32-int64.mzML --mz32 --inten64 --overwrite
-```
-
-## Query With Python
+## Python API
 
 ```python
-from mzduck import MzDuckFile, example_data_path
+from mzduck import MzDuckFile, diff_paths, validate_path
 
-with MzDuckFile.open(example_data_path("tiny.mzduck")) as db:
-    print(db.inspect())
+with MzDuckFile.open("output.mzduck") as db:
+    first = db.get_spectrum_by_index(0)
+    same = db.get_spectrum_by_id(first["id"])
+    for spectrum in db.iter_spectra():
+        print(spectrum["spectrum_index"], spectrum["scan_number"], spectrum["rt"])
+    for chromatogram in db.iter_chromatograms():
+        print(chromatogram["id"])
 
-    spectrum = db.get_spectrum(1)
-    print(spectrum["title"])
-    print(spectrum["native_id"])
-    print(spectrum["mz"])
-    print(spectrum["intensity"])
-
-    rows = db.query(
-        """
-        SELECT scan_number, rt, precursor_mz, precursor_charge
-        FROM mgf
-        WHERE precursor_mz BETWEEN ? AND ?
-        """,
-        [440.0, 450.0],
-    ).fetchall()
-    print(rows)
+print(validate_path("output.mzduck").as_dict())
+print(diff_paths("input.mzML", "output.mzduck").as_dict())
 ```
 
-## Useful SQL Queries
+`spectrum_index` is the stable dense identity. `scan_number` is nullable and may repeat; `get_spectrum(scan_number)` raises `AmbiguousLookupError` for repeated values. Retention and chromatogram time are exposed in seconds, and ion injection time in milliseconds.
 
-Find precursor spectra in a mass window:
+The same API opens DuckDB files, Parquet directories, and Parquet ZIP files. Parquet handles are read-only.
+
+## SQL
+
+The full profile uses normalized physical relations and an MGF compatibility view:
 
 ```sql
-SELECT scan_number, rt, precursor_mz, precursor_charge
+SELECT spectrum_index, scan_number, ms_level, rt_seconds
+FROM spectra
+ORDER BY spectrum_index;
+
+SELECT spectrum_index, scan_number, precursor_mz, rt_seconds
 FROM mgf
-WHERE precursor_mz BETWEEN 440.0 AND 450.0
-ORDER BY rt;
+WHERE precursor_mz BETWEEN 440 AND 450;
+
+SELECT s.spectrum_index, p.precursor_ordinal, i.ion_ordinal, i.mz, i.charge
+FROM spectra s
+JOIN precursors p ON p.owner_kind = 1 AND p.owner_index = s.spectrum_index
+LEFT JOIN selected_ions i
+  ON i.owner_kind = p.owner_kind
+ AND i.owner_index = p.owner_index
+ AND i.precursor_ordinal = p.precursor_ordinal
+ORDER BY s.spectrum_index, p.precursor_ordinal, i.ion_ordinal;
 ```
 
-Get the peaks for one spectrum in source order:
-
-```sql
-SELECT
-  generate_subscripts(mz_array, 1) - 1 AS peak_index,
-  UNNEST(mz_array) AS mz,
-  UNNEST(intensity_array) AS intensity
-FROM mgf
-WHERE scan_number = 1
-ORDER BY peak_index;
-```
-
-Join MS2 payload with optional detail:
-
-```sql
-SELECT
-  m.scan_number,
-  m.rt,
-  m.precursor_mz,
-  d.precursor_scan_number,
-  d.collision_energy,
-  d.activation_type
-FROM mgf AS m
-LEFT JOIN ms2_spectra AS d USING (scan_number)
-ORDER BY m.source_index;
-```
-
-Extract a product-ion chromatogram:
-
-```sql
-SELECT rt, SUM(intensity) AS xic
-FROM (
-  SELECT
-    rt,
-    UNNEST(mz_array) AS mz,
-    UNNEST(intensity_array) AS intensity
-  FROM mgf
-) peaks
-WHERE mz BETWEEN 149.0 AND 151.0
-GROUP BY rt
-ORDER BY rt;
-```
-
-Inspect exact text fallbacks:
-
-```sql
-SELECT scan_number, field_name, value
-FROM spectrum_text_overrides
-ORDER BY scan_number, field_name;
-```
-
-## Metadata
-
-`run_metadata` stores provenance, mzML header XML fragments, counts by MS
-level, array dtype choices, compaction settings, templates, filter-string
-policy, `source_compression`, `container_format`, and a JSON table registry.
-
-## Regenerate Example Data
-
-The bundled example files are generated from `examples/make_example_data.py`:
+## Export
 
 ```bash
-python examples/make_example_data.py
+mzduck export-mgf output.mzduck -o output.mgf --overwrite
+mzduck export-mzml output.mzduck -o roundtrip.mzML --overwrite
+mzduck export-mzml output.mzduck -o float32.mzML --32 --overwrite
+mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
+mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite
 ```
 
-This rewrites the files under `mzduck/example_data/`.
+Full v3 mzML export preserves mixed representation/polarity, nested scan and precursor structures, chromatograms, typed auxiliary arrays, and raw encoded payload fallbacks. Exported XML is semantically equivalent rather than byte-identical.

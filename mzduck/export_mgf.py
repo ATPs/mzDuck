@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import uuid
 
 import duckdb
 
 from .reconstruction import mgf_title_for_scan
 from .schema import table_exists
+from .schema import schema_version
 
 SELF_DESCRIBING_MGF_PARQUET_COLUMNS = {
     "scan_number",
@@ -107,6 +110,9 @@ def export_mgf(conn, output_path, *, overwrite=False):
     if not table_exists(conn, "mgf"):
         raise ValueError("This mzDuck file does not contain an mgf table")
 
+    if schema_version(conn) == "3":
+        return export_mgf_v3(conn, output_path, overwrite=overwrite)
+
     path = ensure_output_path(output_path, overwrite=overwrite)
     metadata = dict(conn.execute("SELECT key, value FROM run_metadata").fetchall())
     rt_unit = metadata.get("rt_unit")
@@ -151,6 +157,88 @@ def export_mgf(conn, output_path, *, overwrite=False):
                 intensity_array=intensity_array,
             )
     return path
+
+
+def export_mgf_v3(conn, output_path, *, overwrite=False):
+    if conn.execute("SELECT COUNT(*) FROM mgf").fetchone()[0] == 0:
+        raise ValueError("This mzDuck file does not contain any MGF-compatible spectra")
+    final_path = Path(output_path)
+    if final_path.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists: {final_path}")
+    if not final_path.parent.exists():
+        raise FileNotFoundError(f"Output directory does not exist: {final_path.parent}")
+    staging = final_path.with_name(f".{final_path.name}.staging.{uuid.uuid4().hex}")
+    metadata = dict(conn.execute("SELECT key, value FROM run_metadata").fetchall())
+    relation = conn.execute(
+        "SELECT table_type FROM information_schema.tables WHERE table_schema='main' AND table_name='mgf'"
+    ).fetchone()[0]
+    if str(relation).upper() == "VIEW":
+        query = """
+            WITH first_precursor AS (
+                SELECT p.*, row_number() OVER (PARTITION BY owner_index ORDER BY precursor_ordinal) AS owner_rank
+                FROM precursors p WHERE owner_kind=1
+            ), first_ion AS (
+                SELECT i.*, row_number() OVER (PARTITION BY owner_index, precursor_ordinal ORDER BY ion_ordinal) AS precursor_rank
+                FROM selected_ions i WHERE owner_kind=1
+            )
+            SELECT s.spectrum_index, s.scan_number, s.rt_seconds,
+                   COALESCE(i.mz, p.isolation_target_mz), i.intensity, i.charge,
+                   d.mz_f32, d.mz_f64, d.intensity_f32, d.intensity_f64
+            FROM spectra s JOIN spectrum_data d USING (spectrum_index)
+            LEFT JOIN first_precursor p ON p.owner_index=s.spectrum_index AND p.owner_rank=1
+            LEFT JOIN first_ion i ON i.owner_index=s.spectrum_index AND i.precursor_ordinal=p.precursor_ordinal AND i.precursor_rank=1
+            WHERE s.ms_level=2 AND s.representation=1
+            ORDER BY s.spectrum_index
+        """
+    else:
+        query = """
+            SELECT spectrum_index, scan_number, rt_seconds, precursor_mz,
+                   precursor_intensity, precursor_charge, mz_f32, mz_f64,
+                   intensity_f32, intensity_f64
+            FROM mgf ORDER BY spectrum_index
+        """
+    duplicate_scans = {
+        row[0]
+        for row in conn.execute(
+            "SELECT scan_number FROM mgf WHERE scan_number IS NOT NULL GROUP BY scan_number HAVING COUNT(*) > 1"
+        ).fetchall()
+    }
+    cursor = conn.execute(query)
+    try:
+        with staging.open("w", encoding="utf-8", newline="\n") as handle:
+            while True:
+                row = cursor.fetchone()
+                if row is None:
+                    break
+                spectrum_index, scan_number, rt_seconds, precursor_mz, precursor_intensity, precursor_charge, mz_f32, mz_f64, intensity_f32, intensity_f64 = row
+                mz_array = mz_f32 if mz_f32 is not None else mz_f64
+                intensity_array = intensity_f32 if intensity_f32 is not None else intensity_f64
+                if mz_array is None or intensity_array is None:
+                    raise ValueError(f"Spectrum {spectrum_index} has an unavailable primary array")
+                if len(mz_array) != len(intensity_array):
+                    raise ValueError(f"Spectrum {spectrum_index} has mismatched primary arrays")
+                unique_scan = scan_number is not None and scan_number not in duplicate_scans
+                number = scan_number if unique_scan else spectrum_index
+                charge = int(precursor_charge) if precursor_charge is not None else 0
+                source = metadata.get("mgf_title_source") or "mzduck"
+                write_mgf_record(
+                    handle,
+                    title=f"{source}.{number}.{number}.{charge}",
+                    rt_seconds=rt_seconds,
+                    precursor_mz=precursor_mz,
+                    precursor_intensity=precursor_intensity,
+                    precursor_charge=precursor_charge,
+                    mz_array=mz_array,
+                    intensity_array=intensity_array,
+                )
+        os.replace(staging, final_path)
+    except Exception:
+        try:
+            staging.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    return final_path
 
 
 def export_mgf_parquet(parquet_path, output_path, *, overwrite=False):

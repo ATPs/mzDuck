@@ -88,3 +88,26 @@ This is the single rolling key-change log for the repository. Append new dated s
 - because the source file was profile data, `msconvert --filter "peakPicking true 1-"` is now used to create the centroid `examples/data/small.mzML` sample.
 - `examples/data/` now contains `small.mzML`, `small.mzduck`, `small.mgf`, `small.mzduck.mgf`, and `small.mgf.parquet`.
 - `examples/README.md` now documents the `small.*` example set and its approximate scale.
+
+## 2026-07-27 19:28 Asia/Shanghai
+
+- approved implementation of schema v3 and package version 0.2.0
+- v3 will use dense entity indices, complete spectrum/chromatogram structures, typed arbitrary arrays, raw payload fallbacks, manifests, validation, and semantic diff
+- schema-v2 DuckDB reading remains supported; new writes will use v3 only
+- the current bundled v2 database will be retained as a real historical compatibility fixture
+- DuckDB and Parquet compression settings will become separate public options
+
+## 2026-07-27 20:57 Asia/Shanghai
+
+- implemented schema v3 and package 0.2.0 end to end: normalized streaming import, mixed/profile spectra and chromatograms, complete nested structures, generic typed/ASCII/raw arrays, structured issues, exact-or-rule text reconstruction, three-container reads, manifests, canonical APIs, MGF/mzML export, validation, and semantic diff
+- split DuckDB/Parquet compression controls; added selectors, repeatable indexes, issue modes, and consistent 0/1/2 CLI outcomes
+- regenerated the current v3 fixture and preserved `tiny-v2.mzduck` byte-for-byte for compatibility
+- added fidelity, container-safety, compatibility, raw-payload, repair, diff, validation, and round-trip tests; a real PRIDE full v3 file validated cleanly and fresh-copy compaction removed unused DuckDB blocks
+
+## 2026-07-27 21:35 Asia/Shanghai
+
+- finalized schema-v3 feature and DuckDB codec metadata, regenerated and validated the bundled v3 fixture, and retained the historical v2 fixture at its original SHA-256
+- corrected the schema-v3 README reconstruction and normalized-relation SQL examples
+- on PRIDE `PXD010154/1556259.mzML.gz`, the 93,073,408-byte MGF-compact v3 output was smaller than the 117,714,944-byte same-content v2 baseline
+- median v3/v2 performance ratios were 1.153 for 100 whole-spectrum lookups and 0.994 for full MGF export, both within the approved 1.20 limit
+- final conda-base test result: 45 passed, 15 warnings

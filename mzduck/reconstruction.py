@@ -59,6 +59,12 @@ def render_template(template, **values):
 
 def thermo_ms2_v1_filter_string(record):
     activation_type = record.get("activation_type")
+    activation_type = {
+        "beam-type collision-induced dissociation": "HCD",
+        "beam-type collisional dissociation": "HCD",
+        "higher-energy collision-induced dissociation": "HCD",
+        "collision-induced dissociation": "CID",
+    }.get(activation_type, activation_type)
     prefix = THERMO_FILTER_PREFIXES.get(activation_type)
     if prefix is None:
         return None
