@@ -21,6 +21,19 @@ def test_cli_help_includes_examples_and_precision_flags(capsys):
     assert "physical MGF table" in captured.out
     assert "--mz64" in captured.out
     assert "--inten32" in captured.out
+    assert "Commands:" in captured.out
+    assert "Storage defaults:" in captured.out
+    assert "Compatibility and safety:" in captured.out
+    assert "Exit status:" in captured.out
+    assert "mzduck COMMAND --help" in captured.out
+
+
+def test_cli_version(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == "mzduck 0.2.1\n"
 
 
 def test_convert_help_mentions_parquet_and_mode_split(capsys):

@@ -127,3 +127,10 @@ This is the single rolling key-change log for the repository. Append new dated s
 
 - prepared the tested Parquet V2 and rounded-intensity implementation for the `v0.2.1` GitHub release
 - confirmed that MGF Parquet keeps the v0.2.0 logical column projection and types; 0.2.1 changes default intensity values, physical Parquet encoding, and provenance KV metadata only
+
+## 2026-07-28 15:26 Asia/Shanghai
+
+- added `mzduck --version` using the installed package version
+- expanded top-level `mzduck --help` with workflows, command descriptions, profiles, storage defaults, compatibility rules, exit statuses, and examples
+- retained complete option listings and command-specific examples under `mzduck COMMAND --help`
+- final conda-base verification passed all 49 tests; the installed CLI reports `mzduck 0.2.1`

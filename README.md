@@ -78,6 +78,7 @@ After installation, both of these should work:
 
 ```bash
 mzduck --help
+mzduck --version
 python -m mzduck --help
 ```
 
@@ -187,6 +188,10 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 - `inspect`: print a summary of a `.mzduck` file
 - `validate`: validate schema, content relations, issues, manifest, and checksums
 - `diff`: semantically compare mzML or mzDuck inputs
+
+Top-level `mzduck --help` summarizes the main workflows, profiles, storage
+defaults, compatibility rules, exit statuses, and examples. Use
+`mzduck COMMAND --help` for every command-specific option.
 
 ## Command Reference
 

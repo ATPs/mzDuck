@@ -2,6 +2,10 @@
 
 The bundled `tiny.mzML` contains two MS2 spectra and five peaks. `tiny.mzduck` is its current schema-v3 conversion; `tiny-v2.mzduck` is retained only for reader compatibility tests.
 
+Use `mzduck --version` to print the installed package version. Top-level
+`mzduck --help` summarizes workflows and policies; `mzduck COMMAND --help`
+shows complete command-specific options and examples.
+
 ## Convert
 
 ```bash

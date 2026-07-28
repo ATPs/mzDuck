@@ -4,6 +4,11 @@
 
 mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.1 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
 
+The CLI exposes the installed package version through `mzduck --version`.
+Top-level help documents workflows, profiles, storage defaults, compatibility,
+exit statuses, and representative examples; subcommand help remains the source
+for complete command-specific options.
+
 The full profile preserves centroid and profile spectra, mixed polarity, chromatograms, multiple scans and scan windows, multiple precursors and selected ions, activation/product data, arbitrary binary arrays, and typed CV/user parameters. The spectrum-only selection modes exclude chromatograms. `--ms2-mgf-only` is intentionally a smaller MGF-native contract rather than a complete mzML archive.
 
 ## Identity and units

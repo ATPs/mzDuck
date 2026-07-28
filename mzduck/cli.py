@@ -9,6 +9,7 @@ from pathlib import Path
 
 import duckdb
 
+from . import __version__
 from .export_mgf import export_mgf_parquet
 from .diff import diff_paths, format_diff_text
 from .file import MzDuckFile
@@ -126,25 +127,72 @@ Defaults:
 # Schema-v3 summary shown by the top-level help. Detailed relation semantics live
 # in design/design.md and are intentionally not duplicated in every subcommand.
 MAIN_DESCRIPTION = """\
-mzDuck converts mzML into schema-v3 DuckDB or Parquet analysis containers.
+mzDuck converts mzML mass-spectrometry data into compact, queryable DuckDB or
+Parquet containers and exports stored data back to MGF or semantic mzML.
 
 The full profile preserves centroid/profile spectra, mixed polarity,
 chromatograms, nested precursor/scan structures, arbitrary typed arrays, and
-raw encoded fallbacks. Schema-v2 DuckDB files remain readable.
+raw encoded fallbacks. New output uses schema v3; historical schema-v2 DuckDB
+files remain readable through the compatibility adapter.
 """
 
 MAIN_EPILOG = """\
+Core workflows:
+  Convert mzML to the default single-file DuckDB container:
+    mzduck convert input.mzML.gz -o output.mzduck --overwrite
+
+  Write normalized Parquet as a directory or ZIP container:
+    mzduck convert input.mzML.gz -o parquet-dir --parquet --overwrite
+    mzduck convert input.mzML.gz -o parquet.zip --parquet-zip --overwrite
+
+  Create and later export a self-describing single-file MGF Parquet artifact:
+    mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
+    mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite
+
+Commands:
+  convert      mzML/mzML.gz -> .mzduck, Parquet directory, or Parquet ZIP
+  mzml-mgf     mzML/mzML.gz -> self-describing single-file .mgf.parquet
+  export-mgf   .mzduck or .mgf.parquet -> Mascot Generic Format
+  export-mzml  full mzDuck container -> semantic mzML
+  inspect      show schema, profile, counts, ranges, and storage policies
+  validate     check schema, relations, arrays, manifests, and checksums
+  diff         semantically compare mzML, mzML.gz, or mzDuck inputs
+
+Profiles and fidelity:
+  The default full profile preserves spectra, chromatograms, nested structures,
+  parameters, and typed or raw arrays. Its `mgf` relation is a derived view.
+  --ms2-mgf-only stores a physical MGF table and intentionally omits the full
+  mzML detail model. mzML export is semantically faithful, not byte-identical.
+
+Storage defaults:
+  DuckDB output uses automatic compression. Parquet output uses Zstd level 6
+  and Parquet V2 encodings. Finite floating intensity-array values are rounded
+  half away from zero while retaining float32/float64 dtype. Use
+  --no-parquet-v2 or --no-round-intensity when those policies are unwanted.
+  TIC, base-peak intensity, precursor intensity, and other scalar metadata are
+  not rounded.
+
+Compatibility and safety:
+  Readers accept schema-v2 DuckDB and schema-v3 DuckDB/Parquet containers.
+  Parquet directory and ZIP handles are read-only. Validation and diff expose
+  stored import issues; raw undecodable arrays are retained without guessing.
+
+Exit status:
+  0  success, valid container, or semantically equal inputs
+  1  content issues, invalid container, or semantic differences
+  2  arguments, I/O, permissions, or unreadable input errors
+
 Examples:
   mzduck convert input.mzML -o output.mzduck --overwrite
-  mzduck convert input.mzML.gz -o out.parquet.zip --parquet-zip --overwrite
+  mzduck convert input.mzML -o exact.mzduck --no-round-intensity --overwrite
+  mzduck convert input.mzML -o mgf-only.mzduck --ms2-mgf-only --overwrite
   mzduck validate output.mzduck --json
   mzduck diff input.mzML output.mzduck
   mzduck inspect output.mzduck --json
   mzduck export-mgf output.mzduck -o output.mgf --overwrite
   mzduck export-mzml output.mzduck -o output.mzML --mz64 --inten32 --overwrite
 
-The full DuckDB profile exposes `mgf` as a view. `--ms2-mgf-only` stores a
-physical MGF table and intentionally omits the complete mzML detail model.
+Run `mzduck COMMAND --help` for every option and command-specific examples.
 """
 
 
@@ -154,6 +202,12 @@ def build_parser():
         formatter_class=HelpFormatter,
         description=MAIN_DESCRIPTION,
         epilog=MAIN_EPILOG,
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="show the installed mzDuck version and exit",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
