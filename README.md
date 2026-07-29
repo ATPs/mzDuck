@@ -10,7 +10,7 @@ The project is intentionally practical: a single-file primary container, a Pytho
 - Single-file primary container: the default output is one DuckDB-backed `.mzduck` file.
 - Python package and CLI: install with `pip`, run `mzduck ...`, or `import mzduck` directly.
 - SQL-native workflow: query normalized spectrum, scan, precursor, chromatogram, parameter, and array relations directly.
-- High-fidelity scope: schema v3 supports centroid/profile spectra, mixed polarity, chromatograms, one-to-many structures, and arbitrary binary arrays.
+- High-fidelity scope: schema v4 supports centroid/profile spectra, mixed polarity, chromatograms, one-to-many structures, and arbitrary binary arrays.
 - Practical round-trip story: export MGF or semantic mzML from the same stored file.
 - Compact storage: v3 interns repeated definitions, uses exact-or-rule text reconstruction, and keeps a dedicated physical MGF-compact profile.
 
@@ -487,7 +487,7 @@ Across a fixed 10-file `.mzML.gz` validation set, default DuckDB output averaged
 
 ## Limitations
 
-- schema-v2 files are read-only compatibility inputs; new writes are schema v3
+- schema-v2 and schema-v3 files are read-only compatibility inputs; new writes are schema v4
 - Parquet-backed handles are read-only
 - `mzduck export-mzml` aims for semantic fidelity, not source XML identity
 

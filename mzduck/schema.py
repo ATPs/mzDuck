@@ -7,8 +7,8 @@ import re
 
 from .reconstruction import DEFAULT_MGF_TITLE_TEMPLATE
 
-SCHEMA_VERSION = "3"
-SUPPORTED_SCHEMA_VERSIONS = {"2", "3"}
+SCHEMA_VERSION = "4"
+SUPPORTED_SCHEMA_VERSIONS = {"2", "3", "4"}
 
 RUN_METADATA_DDL = """
 CREATE TABLE run_metadata (
@@ -505,6 +505,9 @@ def validate_required_schema(conn):
     if version == "3":
         validate_v3_schema(conn)
         return
+    if version == "4":
+        validate_v4_schema(conn)
+        return
     validate_v2_schema(conn)
 
 
@@ -530,6 +533,38 @@ def validate_v3_schema(conn):
     missing = required - names
     if missing:
         raise ValueError("Missing required v3 relation(s): " + ", ".join(sorted(missing)))
+    for name in names:
+        if relations[name] == "VIEW":
+            continue
+        try:
+            relation_spec(name)
+        except KeyError:
+            continue
+        validate_relation_schema(conn, name)
+
+
+def validate_v4_schema(conn):
+    from .schema_v4 import relation_spec, validate_relation_schema
+
+    relations = {
+        row[0]: str(row[1]).upper()
+        for row in conn.execute(
+            "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema='main'"
+        ).fetchall()
+    }
+    names = set(relations)
+    profile_row = conn.execute(
+        "SELECT value FROM run_metadata WHERE key='profile'"
+    ).fetchone()
+    profile = profile_row[0] if profile_row else "full"
+    required = {"run_metadata", "import_issues"}
+    if profile == "mgf-compact":
+        required.add("mgf")
+    else:
+        required.update({"spectra", "spectrum_data"})
+    missing = required - names
+    if missing:
+        raise ValueError("Missing required v4 relation(s): " + ", ".join(sorted(missing)))
     for name in names:
         if relations[name] == "VIEW":
             continue

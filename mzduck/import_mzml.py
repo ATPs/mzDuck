@@ -136,10 +136,12 @@ def validated_precursor_charge(value, *, source, source_index, scan_number):
         return None
     if PRECURSOR_CHARGE_MIN <= charge <= PRECURSOR_CHARGE_MAX:
         return charge
-    raise SkipSpectrum(
-        f"{source}: skipping spectrum {source_index} (scan {scan_number}) because "
-        f"precursor charge {charge} is out of range"
+    emit_runtime_warning(
+        f"{source}: spectrum {source_index} (scan {scan_number}) has precursor "
+        f"charge {charge} outside the signed TINYINT range "
+        f"({PRECURSOR_CHARGE_MIN}..{PRECURSOR_CHARGE_MAX}); stored as 0"
     )
+    return 0
 
 TOP_LEVEL_PARAM_SKIP = {
     "index",
@@ -221,7 +223,7 @@ def convert_mzml_to_mzduck(
     mz_precision=32,
     intensity_precision=32,
 ):
-    """Convert one mzML run into a schema-v3 mzDuck database."""
+    """Convert one mzML run into a schema-v4 mzDuck database."""
     indexes = list(index or ())
     if index_scan or index_scan_number:
         indexes.append("scan")
@@ -1054,7 +1056,7 @@ def copy_query_to_parquet(
 
 def mgf_parquet_projection_query(metadata: dict[str, str]) -> str:
     title_source = metadata.get("mgf_title_source") or "mzduck"
-    if metadata.get("schema_version") == "3":
+    if metadata.get("schema_version") in {"3", "4"}:
         mz_precision = metadata.get("mz_array_precision")
         intensity_precision = metadata.get("intensity_array_precision")
         mz_array = mgf_parquet_array_expression("mz", mz_precision)

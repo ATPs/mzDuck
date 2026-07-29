@@ -78,7 +78,7 @@ def test_export_mgf_from_self_describing_parquet(tiny_mzml, tmp_path):
     assert int(spectra[0]["params"]["charge"][0]) == 2
 
 
-def test_export_mgf_from_parquet_keeps_spectrum_with_invalid_charge_null(
+def test_export_mgf_from_parquet_keeps_spectrum_with_normalized_charge(
     tiny_invalid_charge_mzml, tmp_path
 ):
     parquet_path = tmp_path / "tiny-invalid.mgf.parquet"
@@ -94,15 +94,15 @@ def test_export_mgf_from_parquet_keeps_spectrum_with_invalid_charge_null(
             "--batch-size",
             "1",
         ]
-    ) == 1
+    ) == 0
     assert main(["export-mgf", str(parquet_path), str(output)]) == 0
 
     text = output.read_text()
     assert text.count("BEGIN IONS") == 2
-    assert text.count("CHARGE=") == 1
+    assert text.count("CHARGE=") == 2
     spectra = list(mgf.read(str(output)))
     assert len(spectra) == 2
-    assert "charge" not in spectra[0]["params"]
+    assert int(spectra[0]["params"]["charge"][0]) == 0
     assert int(spectra[1]["params"]["charge"][0]) == 3
 
 

@@ -9,10 +9,10 @@ import pytest
 from mzduck import MzDuckFile
 
 
-def test_import_creates_v3_schema_manifest_and_metadata(tiny_mzduck):
+def test_import_creates_v4_schema_manifest_and_metadata(tiny_mzduck):
     with MzDuckFile.open(tiny_mzduck, read_only=True) as db:
         metadata = db.metadata()
-        assert metadata["schema_version"] == "3"
+        assert metadata["schema_version"] == "4"
         assert metadata["format_name"] == "mzDuck"
         assert metadata["source_filename"] == "tiny.mzML"
         assert metadata["source_compression"] == "none"
@@ -22,12 +22,38 @@ def test_import_creates_v3_schema_manifest_and_metadata(tiny_mzduck):
         assert metadata["rt_unit"] == "second"
         assert metadata["native_id_template"] == "controllerType=0 controllerNumber=1 scan={scan_number}"
         manifest = json.loads(metadata["mzduck_manifest"])
-        assert manifest["format"] == {"name": "mzDuck", "schema_version": 3}
+        assert manifest["format"] == {"name": "mzDuck", "schema_version": 4}
 
         assert db.query("SELECT COUNT(*) FROM spectra").fetchone()[0] == 2
         assert db.query("SELECT SUM(COALESCE(len(mz_f32), len(mz_f64))) FROM spectrum_data").fetchone()[0] == 5
         assert db.query("SELECT COUNT(*) FROM mgf").fetchone()[0] == 2
         assert db.query("SELECT table_type FROM information_schema.tables WHERE table_name='mgf'").fetchone()[0] == "VIEW"
+        assert {row[0]: row[1] for row in db.query("DESCRIBE selected_ions").fetchall()}["charge"] == "TINYINT"
+        assert {row[0]: row[1] for row in db.query("DESCRIBE mgf").fetchall()}["precursor_charge"] == "TINYINT"
+
+
+def test_import_normalizes_out_of_range_charge_to_zero(tiny_invalid_charge_mzml, tmp_path, capsys):
+    path = tmp_path / "invalid-charge.mzduck"
+
+    with MzDuckFile.from_mzml(
+        tiny_invalid_charge_mzml,
+        path,
+        overwrite=True,
+        batch_size=1,
+        compute_sha256=False,
+    ) as db:
+        assert db.query("SELECT charge FROM selected_ions WHERE owner_index = 0").fetchone()[0] == 0
+        assert db.query("SELECT precursor_charge FROM mgf WHERE spectrum_index = 0").fetchone()[0] == 0
+        assert db.metadata()["unresolved_error_count"] == "0"
+        issue = db.query(
+            """
+            SELECT severity, original_value_json, repaired_value_json, resolved
+            FROM import_issues WHERE code = 'charge_state_out_of_range'
+            """
+        ).fetchone()
+        assert issue == ("warning", "1294941225", "0", True)
+
+    assert "mzduck warning: charge state 1294941225" in capsys.readouterr().err
 
 
 def test_get_spectrum_preserves_peak_order_and_nested_structure(tiny_mzduck):
@@ -100,6 +126,7 @@ def test_ms2_mgf_only_mode_has_physical_contract(tiny_mzml, tmp_path):
         assert tables == {"mgf", "run_metadata", "import_issues"}
         assert db.metadata()["profile"] == "mgf-compact"
         assert db.query("SELECT table_type FROM information_schema.tables WHERE table_name='mgf'").fetchone()[0] == "BASE TABLE"
+        assert {row[0]: row[1] for row in db.query("DESCRIBE mgf").fetchall()}["precursor_charge"] == "TINYINT"
         spectrum = db.get_spectrum(1)
         assert spectrum["title"] == "mgf-only.1.1.2"
         mzml_path = tmp_path / "mgf-only-roundtrip.mzML"

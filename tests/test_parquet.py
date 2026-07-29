@@ -4,6 +4,7 @@ import json
 import zipfile
 
 import duckdb
+import pytest
 
 from mzduck import MzDuckFile
 from mzduck.cli import main
@@ -343,7 +344,7 @@ def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_pat
     ) == "window"
 
 
-def test_cli_mzml_mgf_keeps_invalid_charge_spectrum_with_null_charge(
+def test_cli_mzml_mgf_normalizes_invalid_charge_to_zero(
     tiny_invalid_charge_mzml, tmp_path, capsys
 ):
     output = tmp_path / "tiny-invalid.mgf.parquet"
@@ -358,18 +359,48 @@ def test_cli_mzml_mgf_keeps_invalid_charge_spectrum_with_null_charge(
             "--batch-size",
             "1",
         ]
-    ) == 1
+    ) == 0
 
     captured = capsys.readouterr()
-    assert "charge state 1294941225 is outside the supported physical range" in captured.err
+    assert "mzduck warning: charge state 1294941225 is outside the signed TINYINT range" in captured.err
     assert parquet_scalar(
         output,
         "SELECT COUNT(*) FROM read_parquet('{path}')",
     ) == 2
     assert parquet_scalar(
         output,
-        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE scan_number=1 AND precursor_charge IS NULL",
+        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE scan_number=1 AND precursor_charge = 0",
     ) == 1
+    assert parquet_types(output)["precursor_charge"] == "TINYINT"
+
+
+@pytest.mark.parametrize(
+    ("container_option", "output_name"),
+    [("--parquet", "invalid-charge.parquet"), ("--parquet-zip", "invalid-charge.parquet.zip")],
+)
+def test_cli_convert_normalizes_invalid_charge_in_parquet_containers(
+    tiny_invalid_charge_mzml, tmp_path, capsys, container_option, output_name
+):
+    output = tmp_path / output_name
+
+    assert main(
+        [
+            "convert",
+            str(tiny_invalid_charge_mzml),
+            "-o",
+            str(output),
+            container_option,
+            "--overwrite",
+            "--batch-size",
+            "1",
+        ]
+    ) == 0
+
+    with MzDuckFile.open(output) as handle:
+        assert handle.query("SELECT charge FROM selected_ions WHERE owner_index = 0").fetchone()[0] == 0
+        assert {row[0]: row[1] for row in handle.query("DESCRIBE selected_ions").fetchall()}["charge"] == "TINYINT"
+        assert handle.metadata()["schema_version"] == "4"
+    assert "mzduck warning: charge state 1294941225" in capsys.readouterr().err
 
 
 def test_cli_mzml_mgf_fails_when_selected_scans_have_no_ms2(

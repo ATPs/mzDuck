@@ -46,8 +46,9 @@ def load_manifest(directory: Path):
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid mzDuck manifest: {exc}") from exc
-    if manifest.get("format", {}).get("schema_version") != 3:
-        raise ValueError("Only schema-v3 Parquet mzDuck containers are supported")
+    version = manifest.get("format", {}).get("schema_version")
+    if version not in {3, 4}:
+        raise ValueError("Only schema-v3 and schema-v4 Parquet mzDuck containers are supported")
     return manifest
 
 

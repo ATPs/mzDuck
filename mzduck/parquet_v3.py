@@ -14,7 +14,10 @@ import duckdb
 
 from .container import MANIFEST_NAME
 from .import_v3 import convert_mzml_to_mzduck_v3
-from .schema_v3 import relation_schema_sha256, relation_spec
+from .schema_v3 import relation_schema_sha256 as relation_schema_sha256_v3
+from .schema_v3 import relation_spec as relation_spec_v3
+from .schema_v4 import relation_schema_sha256 as relation_schema_sha256_v4
+from .schema_v4 import relation_spec as relation_spec_v4
 
 
 def convert_mzml_to_parquet_v3(
@@ -95,6 +98,13 @@ def export_database_to_parquet(
         base_manifest = json.loads(
             conn.execute("SELECT value FROM run_metadata WHERE key='mzduck_manifest'").fetchone()[0]
         )
+        schema_version = int(base_manifest["format"]["schema_version"])
+        if schema_version == 4:
+            relation_spec = relation_spec_v4
+            relation_schema_sha256 = relation_schema_sha256_v4
+        else:
+            relation_spec = relation_spec_v3
+            relation_schema_sha256 = relation_schema_sha256_v3
         relations = []
         physical = conn.execute(
             "SELECT table_name FROM information_schema.tables WHERE table_schema='main' AND table_type='BASE TABLE' ORDER BY table_name"

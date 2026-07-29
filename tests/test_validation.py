@@ -7,10 +7,10 @@ from mzduck.import_mzml import convert_mzml_to_parquet
 from mzduck.validation import validate_path
 
 
-def test_validate_v3_and_historical_v2(tiny_mzduck):
+def test_validate_v4_and_historical_v2(tiny_mzduck):
     current = validate_path(tiny_mzduck)
     assert current.valid
-    assert current.schema_version == "3"
+    assert current.schema_version == "4"
 
     historical = validate_path("mzduck/example_data/tiny-v2.mzduck")
     assert historical.valid

@@ -132,7 +132,8 @@ Parquet containers and exports stored data back to MGF or semantic mzML.
 
 The full profile preserves centroid/profile spectra, mixed polarity,
 chromatograms, nested precursor/scan structures, arbitrary typed arrays, and
-raw encoded fallbacks. New output uses schema v3; historical schema-v2 DuckDB
+raw encoded fallbacks. New output uses schema v4; historical schema-v2 and
+schema-v3 DuckDB
 files remain readable through the compatibility adapter.
 """
 
@@ -174,7 +175,7 @@ Storage defaults:
   not rounded.
 
 Compatibility and safety:
-  Readers accept schema-v2 DuckDB and schema-v3 DuckDB/Parquet containers.
+  Readers accept schema-v2 DuckDB plus schema-v3/schema-v4 DuckDB and Parquet containers.
   Parquet directory and ZIP handles are read-only. Validation and diff expose
   stored import issues; raw undecodable arrays are retained without guessing.
 
@@ -217,7 +218,7 @@ def build_parser():
         "convert",
         help="convert mzML to mzDuck or Parquet",
         formatter_class=HelpFormatter,
-        description="Convert one mzML or mzML.gz file into schema-v3 DuckDB or Parquet output.",
+        description="Convert one mzML or mzML.gz file into schema-v4 DuckDB or Parquet output.",
         epilog="""\
 Examples:
   mzduck convert input.mzML -o output.mzduck --overwrite

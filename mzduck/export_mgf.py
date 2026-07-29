@@ -110,7 +110,7 @@ def export_mgf(conn, output_path, *, overwrite=False):
     if not table_exists(conn, "mgf"):
         raise ValueError("This mzDuck file does not contain an mgf table")
 
-    if schema_version(conn) == "3":
+    if schema_version(conn) in {"3", "4"}:
         return export_mgf_v3(conn, output_path, overwrite=overwrite)
 
     path = ensure_output_path(output_path, overwrite=overwrite)

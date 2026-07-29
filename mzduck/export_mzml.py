@@ -82,7 +82,7 @@ def export_mzml(
     mz_precision=None,
     intensity_precision=None,
 ):
-    if schema_version(conn) == "3":
+    if schema_version(conn) in {"3", "4"}:
         return export_mzml_v3(
             conn,
             output_path,

@@ -1,4 +1,4 @@
-"""Streaming mzML to mzDuck schema-v3 conversion."""
+"""Streaming mzML to mzDuck schema-v4 conversion."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import re
+import sys
 import uuid
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -26,7 +27,7 @@ from .metadata import (
     source_compression_for_path,
 )
 from .reconstruction import infer_scan_template
-from .schema_v3 import (
+from .schema_v4 import (
     SCHEMA_VERSION,
     create_full_mgf_view,
     create_relations,
@@ -131,6 +132,36 @@ def as_float(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+CHARGE_MIN = -(2**7)
+CHARGE_MAX = 2**7 - 1
+
+
+def normalized_charge(value, *, state, context, entity_index, source_index, path):
+    """Fit a scalar charge into the physical signed-TINYINT domain."""
+    charge = as_int(value)
+    if charge is None or CHARGE_MIN <= charge <= CHARGE_MAX:
+        return charge
+    message = (
+        f"charge state {charge} is outside the signed TINYINT range "
+        f"({CHARGE_MIN}..{CHARGE_MAX}); stored as 0"
+    )
+    print(f"mzduck warning: {message}", file=sys.stderr, flush=True)
+    state.issues.add(
+        "warning",
+        "charge_state_out_of_range",
+        message,
+        context=context,
+        entity_index=entity_index,
+        source_index=source_index,
+        path=path,
+        original=charge,
+        repaired=0,
+        repair_rule="replace_out_of_range_tinyint_charge_with_zero",
+        resolved=True,
+    )
+    return 0
 
 
 def normalize_array_precision(value, label):
@@ -780,19 +811,14 @@ def parse_precursors(element, owner, owner_index, source_index, state):
             mz_param = param_by_accession(ion_params, "MS:1000744") or param_by_name(ion_params, "selected ion m/z")
             charge_param = param_by_accession(ion_params, "MS:1000041") or param_by_name(ion_params, "charge state")
             intensity_param = param_by_accession(ion_params, "MS:1000042") or param_by_name(ion_params, "peak intensity")
-            charge = as_int(charge_param.get("value")) if charge_param else None
-            if charge is not None and not (-128 <= charge <= 127):
-                state.issues.add(
-                    "error",
-                    "invalid_charge_state",
-                    f"charge state {charge} is outside the supported physical range",
-                    context=context,
-                    entity_index=owner_index,
-                    source_index=source_index,
-                    path=f"precursor[{precursor_ordinal}].selectedIon[{ion_ordinal}].charge",
-                    original=charge,
-                )
-                charge = None
+            charge = normalized_charge(
+                charge_param.get("value") if charge_param else None,
+                state=state,
+                context=context,
+                entity_index=owner_index,
+                source_index=source_index,
+                path=f"precursor[{precursor_ordinal}].selectedIon[{ion_ordinal}].charge",
+            )
             state.writers["selected_ions"].append(
                 {
                     "owner_kind": owner, "owner_index": owner_index, "precursor_ordinal": precursor_ordinal, "ion_ordinal": ion_ordinal,
@@ -1046,15 +1072,15 @@ def append_compact_spectrum(element, source_index, spectrum_index, scan_number, 
     mz = primary.get("mz")
     intensity = primary.get("intensity")
     check_declared_length(as_int(element.get("defaultArrayLength")), primary, "spectrum", spectrum_index, source_index, state, {})
-    charge = as_int((param_by_accession(ion_params, "MS:1000041") or {}).get("value"))
-    if charge is not None and not (-128 <= charge <= 127):
-        state.issues.add(
-            "error", "invalid_charge_state",
-            f"charge state {charge} is outside the supported physical range",
-            context="spectrum", entity_index=spectrum_index, source_index=source_index,
-            path="precursor[0].selectedIon[0].charge", original=charge,
-        )
-        charge = None
+    charge_param = param_by_accession(ion_params, "MS:1000041") or param_by_name(ion_params, "charge state")
+    charge = normalized_charge(
+        charge_param.get("value") if charge_param else None,
+        state=state,
+        context="spectrum",
+        entity_index=spectrum_index,
+        source_index=source_index,
+        path="precursor[0].selectedIon[0].charge",
+    )
     row = {
         "spectrum_index": spectrum_index, "source_index": source_index, "scan_number": scan_number,
         "rt_seconds": rt_seconds, "precursor_mz": selected_mz if selected_mz is not None else isolation_mz,
@@ -1217,7 +1243,7 @@ def finalize_metadata(conn, state, issues, metadata, profile):
         )
     manifest = {
         "manifest_version": 1,
-        "format": {"name": "mzDuck", "schema_version": 3},
+        "format": {"name": "mzDuck", "schema_version": int(SCHEMA_VERSION)},
         "writer": {"name": "mzduck", "version": __version__},
         "container": {"kind": "duckdb", "profile": profile},
         "features": feature_list(conn, state, profile),

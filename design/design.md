@@ -1,8 +1,8 @@
-# mzDuck schema v3 design
+# mzDuck schema v4 design
 
 ## Scope and compatibility
 
-mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.3 writes only `schema_version=3`. Readers accept real schema-v2 DuckDB files through the compatibility adapter; schema v1 is not supported. The historical bundled v2 fixture is `mzduck/example_data/tiny-v2.mzduck`, while `tiny.mzduck` is the current v3 fixture.
+mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.3 writes only `schema_version=4`. Readers accept real schema-v2 and schema-v3 DuckDB files through compatibility adapters; schema v1 is not supported. The bundled `tiny.mzduck` remains a schema-v3 compatibility fixture and `tiny-v2.mzduck` is the historical v2 fixture.
 
 The CLI exposes the installed package version through `mzduck --version`.
 Top-level help documents workflows, profiles, storage defaults, compatibility,
@@ -60,7 +60,7 @@ If an array cannot be decoded without guessing, mzDuck stores the bytes after ba
 - `strict`: stop at the first unresolved content error.
 - `repair`: perform only deterministic, lossless structural repairs and record the original value, repaired value, and rule. It never silently guesses.
 
-For example, a declared array length can be repaired from successfully decoded arrays. An out-of-range optional charge is set to null while the original value is retained in `import_issues`; the spectrum and its arrays are not discarded.
+For example, a declared array length can be repaired from successfully decoded arrays. Scalar precursor and selected-ion charges use signed `TINYINT` storage. An out-of-range charge is set to `0`, prints a stderr warning, and records the original and replacement values in a resolved `import_issues` warning; the spectrum and its arrays are not discarded. Raw mzML charge arrays retain their declared source dtype.
 
 ## Text reconstruction and parameters
 
@@ -68,7 +68,7 @@ Native IDs and recognized filter strings use exact-or-rule compression only when
 
 ## Containers and manifest
 
-All v3 outputs declare schema/profile/writer information and relation row counts in a manifest. DuckDB embeds it in `run_metadata`. Parquet directories and ZIP containers store `mzduck_manifest.json` with member roles, schema hashes, row counts, and SHA-256 checksums. ZIP members use `ZIP_STORED`; readers reject absolute paths, parent traversal, and duplicate members before extraction.
+All v4 outputs declare schema/profile/writer information and relation row counts in a manifest. DuckDB embeds it in `run_metadata`. Parquet directories and ZIP containers store `mzduck_manifest.json` with member roles, schema hashes, row counts, and SHA-256 checksums. ZIP members use `ZIP_STORED`; readers reject absolute paths, parent traversal, and duplicate members before extraction.
 
 The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only. Full Parquet containers reconstruct the derived `mgf` compatibility view in memory, so MGF export does not require a redundant physical Parquet member.
 

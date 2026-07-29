@@ -147,7 +147,7 @@ class MzDuckFile:
     def get_spectrum(self, scan_number) -> dict:
         """Get one spectrum by mzML scan number."""
         scan_number = int(scan_number)
-        if schema_version(self.conn) == "3":
+        if schema_version(self.conn) in {"3", "4"}:
             table = "spectra" if table_exists(self.conn, "spectra") else "mgf"
             rows = self.conn.execute(
                 f"SELECT spectrum_index FROM {table} WHERE scan_number = ? ORDER BY spectrum_index",
@@ -208,7 +208,7 @@ class MzDuckFile:
     def get_spectrum_by_index(self, spectrum_index) -> dict:
         """Get one spectrum by its dense zero-based entity index."""
         spectrum_index = int(spectrum_index)
-        if schema_version(self.conn) == "3":
+        if schema_version(self.conn) in {"3", "4"}:
             if table_exists(self.conn, "spectra"):
                 return get_spectrum_v3(self.conn, spectrum_index, self.metadata())
             if table_exists(self.conn, "mgf"):
@@ -230,7 +230,7 @@ class MzDuckFile:
     def iter_spectra(self):
         """Iterate spectra in dense entity-index order."""
         version = schema_version(self.conn)
-        if version == "3":
+        if version in {"3", "4"}:
             table = "spectra" if table_exists(self.conn, "spectra") else "mgf"
             indices = self.conn.execute(
                 f"SELECT spectrum_index FROM {table} ORDER BY spectrum_index"
@@ -256,7 +256,7 @@ class MzDuckFile:
 
     def get_chromatogram_by_index(self, chromatogram_index) -> dict:
         """Get one chromatogram by dense zero-based entity index."""
-        if schema_version(self.conn) != "3" or not table_exists(self.conn, "chromatograms"):
+        if schema_version(self.conn) not in {"3", "4"} or not table_exists(self.conn, "chromatograms"):
             raise KeyError(f"No chromatogram with chromatogram_index={chromatogram_index}")
         return get_chromatogram_v3(self.conn, int(chromatogram_index), self.metadata())
 
@@ -269,7 +269,7 @@ class MzDuckFile:
         return matches[0]
 
     def iter_chromatograms(self):
-        if schema_version(self.conn) != "3" or not table_exists(self.conn, "chromatograms"):
+        if schema_version(self.conn) not in {"3", "4"} or not table_exists(self.conn, "chromatograms"):
             return
         for (index,) in self.conn.execute(
             "SELECT chromatogram_index FROM chromatograms ORDER BY chromatogram_index"
@@ -511,7 +511,7 @@ class MzDuckFile:
         return {key: value for key, value in rows}
 
     def inspect(self) -> dict:
-        if schema_version(self.conn) == "3":
+        if schema_version(self.conn) in {"3", "4"}:
             return inspect_v3(self)
         meta = self.metadata()
         registry = json.loads(meta.get("table_registry") or "[]")

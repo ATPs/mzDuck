@@ -149,3 +149,9 @@ This is the single rolling key-change log for the repository. Append new dated s
 - the output path remains mandatory and explicit; help and documentation now state that no default output path is inferred
 - `export-mgf` continues to reconstruct `RTINSECONDS` from `rt_seconds`
 - conda-base regression passed all 53 tests; generated files have the exact nine-column schema and round-trip to MGF with `RTINSECONDS`
+
+## 2026-07-29 10:33 Asia/Shanghai
+
+- added schema v4 so new DuckDB and Parquet outputs store scalar selected-ion and precursor charges as signed `TINYINT`, while schema-v2 and schema-v3 inputs remain readable
+- out-of-range scalar charges now store as `0`, print one stderr warning, retain the spectrum, and record the original/repaired values as a resolved warning issue
+- added regression coverage for DuckDB, physical Parquet directory/ZIP, and self-describing MGF-Parquet normalization paths; updated schema and compatibility documentation
