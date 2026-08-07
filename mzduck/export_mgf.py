@@ -22,11 +22,25 @@ SELF_DESCRIBING_MGF_PARQUET_COLUMNS = {
     "mz_array",
     "intensity_array",
 }
+SELF_DESCRIBING_MGF_PARQUET_IDENTITY_COLUMNS = {"spectrum_index", "source_index"}
 
 SELF_DESCRIBING_MGF_PARQUET_ERROR = (
     "Parquet input for export-mgf is supported only for self-describing "
     "mzduck mzml-mgf parquet output"
 )
+PARQUET_MAGIC = b"PAR1"
+
+
+def is_parquet_file(input_path):
+    """Return whether a regular file has the standard Parquet boundary magic."""
+    path = Path(input_path)
+    if not path.is_file() or path.stat().st_size < 8:
+        return False
+    with path.open("rb") as handle:
+        if handle.read(4) != PARQUET_MAGIC:
+            return False
+        handle.seek(-4, os.SEEK_END)
+        return handle.read(4) == PARQUET_MAGIC
 
 
 def rt_to_seconds(value, unit):
@@ -93,17 +107,25 @@ def write_mgf_record(
     handle.write("END IONS\n\n")
 
 
-def title_from_parquet(title_source, scan_number, precursor_charge):
+def title_from_parquet(
+    title_source,
+    scan_number,
+    fallback_index,
+    precursor_charge,
+    *,
+    unique_scan,
+):
+    charge = int(precursor_charge) if precursor_charge is not None else 0
     if title_source:
-        charge = int(precursor_charge) if precursor_charge is not None else 0
-        expected_suffix = f".{int(scan_number)}.{int(scan_number)}.{charge}"
-        if str(title_source).endswith(expected_suffix):
-            return str(title_source)
-    return mgf_title_for_scan(
-        {"mgf_title_source": title_source},
-        scan_number,
-        precursor_charge,
-    )
+        for number in (scan_number, fallback_index):
+            if number is None:
+                continue
+            expected_suffix = f".{int(number)}.{int(number)}.{charge}"
+            if str(title_source).endswith(expected_suffix):
+                return str(title_source)
+    number = scan_number if unique_scan else fallback_index
+    source = title_source or "mzduck"
+    return f"{source}.{int(number)}.{int(number)}.{charge}"
 
 
 def export_mgf(conn, output_path, *, overwrite=False):
@@ -245,12 +267,22 @@ def export_mgf_parquet(parquet_path, output_path, *, overwrite=False):
     parquet = ensure_input_file(parquet_path)
     conn = duckdb.connect()
     try:
-        validate_self_describing_mgf_parquet(conn, parquet)
+        columns = validate_self_describing_mgf_parquet(conn, parquet)
         path = ensure_output_path(output_path, overwrite=overwrite)
+        fallback_column = "spectrum_index" if "spectrum_index" in columns else "source_index"
+        duplicate_scans = {
+            row[0]
+            for row in conn.execute(
+                "SELECT scan_number FROM read_parquet(?) "
+                "WHERE scan_number IS NOT NULL GROUP BY scan_number HAVING COUNT(*) > 1",
+                [str(parquet)],
+            ).fetchall()
+        }
         cursor = conn.execute(
-            """
+            f"""
             SELECT
                 scan_number,
+                {fallback_column} AS fallback_index,
                 title,
                 rt_seconds,
                 precursor_mz,
@@ -259,7 +291,7 @@ def export_mgf_parquet(parquet_path, output_path, *, overwrite=False):
                 mz_array,
                 intensity_array
             FROM read_parquet(?)
-            ORDER BY scan_number
+            ORDER BY fallback_index
             """,
             [str(parquet)],
         )
@@ -270,6 +302,7 @@ def export_mgf_parquet(parquet_path, output_path, *, overwrite=False):
                     break
                 (
                     scan_number,
+                    fallback_index,
                     title_source,
                     rt_seconds,
                     precursor_mz,
@@ -280,7 +313,15 @@ def export_mgf_parquet(parquet_path, output_path, *, overwrite=False):
                 ) = row
                 write_mgf_record(
                     handle,
-                    title=title_from_parquet(title_source, scan_number, precursor_charge),
+                    title=title_from_parquet(
+                        title_source,
+                        scan_number,
+                        fallback_index,
+                        precursor_charge,
+                        unique_scan=(
+                            scan_number is not None and scan_number not in duplicate_scans
+                        ),
+                    ),
                     rt_seconds=rt_seconds,
                     precursor_mz=precursor_mz,
                     precursor_intensity=precursor_intensity,
@@ -307,6 +348,21 @@ def validate_self_describing_mgf_parquet(conn, parquet_path: Path):
             f"{SELF_DESCRIBING_MGF_PARQUET_ERROR}; missing column(s): "
             + ", ".join(sorted(missing))
         )
+    if not (columns & SELF_DESCRIBING_MGF_PARQUET_IDENTITY_COLUMNS):
+        raise ValueError(
+            f"{SELF_DESCRIBING_MGF_PARQUET_ERROR}; missing identity column "
+            "(spectrum_index or source_index)"
+        )
+    identity_column = "spectrum_index" if "spectrum_index" in columns else "source_index"
+    invalid_identity = conn.execute(
+        f"SELECT COUNT(*) - COUNT(DISTINCT {identity_column}) FROM read_parquet(?)",
+        [str(parquet_path)],
+    ).fetchone()[0]
+    if invalid_identity:
+        raise ValueError(
+            f"{SELF_DESCRIBING_MGF_PARQUET_ERROR}; {identity_column} must be "
+            "non-null and unique"
+        )
     mismatched = conn.execute(
         """
         SELECT COUNT(*)
@@ -320,3 +376,4 @@ def validate_self_describing_mgf_parquet(conn, parquet_path: Path):
             f"{SELF_DESCRIBING_MGF_PARQUET_ERROR}; "
             f"{mismatched} spectra have mismatched mz/intensity arrays"
         )
+    return columns

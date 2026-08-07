@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import importlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
+from lxml import etree
 
-from mzduck import MzDuckFile
+from mzduck import (
+    AmbiguousLookupError,
+    MzDuckFile,
+    convert_mzml_to_parquet,
+    to_mgf,
+    to_mzml,
+)
+from mzduck.errors import UsageError
 
 
 def test_import_creates_v4_schema_manifest_and_metadata(tiny_mzduck):
@@ -78,6 +87,78 @@ def test_index_and_id_lookup_api(tiny_mzduck):
         assert [item["spectrum_index"] for item in db.iter_spectra()] == [0, 1]
 
 
+def test_complete_id_index_accelerates_template_ids(tiny_mzml, tmp_path):
+    path = tmp_path / "indexed-id.mzduck"
+    with MzDuckFile.from_mzml(
+        tiny_mzml, path, index=("id",), compute_sha256=False
+    ) as db:
+        assert db.metadata()["id_index_complete"] == "true"
+        assert db.query("SELECT COUNT(*) FROM spectrum_id_index").fetchone()[0] == 2
+        assert db.query("SELECT COUNT(*) FROM spectra WHERE native_id_override IS NULL").fetchone()[0] == 2
+        assert db.get_spectrum_by_id(
+            "controllerType=0 controllerNumber=1 scan=2"
+        )["spectrum_index"] == 1
+
+
+def test_old_partial_id_index_falls_back_to_reconstruction(tiny_mzml, tmp_path):
+    path = tmp_path / "partial-id.mzduck"
+    with MzDuckFile.from_mzml(
+        tiny_mzml, path, index=("id",), compute_sha256=False
+    ) as db:
+        db.query("DELETE FROM spectrum_id_index WHERE spectrum_index=1")
+        db.query("DELETE FROM run_metadata WHERE key='id_index_complete'")
+    with MzDuckFile.open(path) as db:
+        assert db.get_spectrum_by_id(
+            "controllerType=0 controllerNumber=1 scan=2"
+        )["spectrum_index"] == 1
+
+
+def test_id_index_handles_raw_ids_and_ambiguity(tiny_mzml, tmp_path):
+    source = tmp_path / "raw-ids.mzML"
+    tree = etree.parse(str(tiny_mzml))
+    spectra = tree.xpath("//*[local-name()='spectrum']")
+    spectra[0].set("id", "index=0")
+    spectra[1].set("id", "index=1")
+    tree.write(str(source), xml_declaration=True, encoding="utf-8")
+    path = tmp_path / "raw-ids.mzduck"
+    with MzDuckFile.from_mzml(
+        source, path, index=("id",), compute_sha256=False
+    ) as db:
+        assert db.get_spectrum_by_id("index=1")["spectrum_index"] == 1
+        db.query("UPDATE spectrum_id_index SET native_id='duplicate'")
+        with pytest.raises(AmbiguousLookupError):
+            db.get_spectrum_by_id("duplicate")
+
+
+def test_top_level_exports_and_parquet_conversion(tiny_mzml, tiny_mzduck, tmp_path):
+    mgf_output = tmp_path / "top-level.mgf"
+    mzml_output = tmp_path / "top-level.mzML"
+    parquet_output = tmp_path / "top-level-parquet"
+    mgf_output.write_text("old")
+    mzml_output.write_text("old")
+
+    with pytest.raises(FileExistsError):
+        to_mgf(tiny_mzduck, mgf_output)
+    with pytest.raises(FileExistsError):
+        to_mzml(tiny_mzduck, mzml_output)
+
+    to_mgf(tiny_mzduck, mgf_output, overwrite=True)
+    to_mzml(tiny_mzduck, mzml_output, overwrite=True)
+    convert_mzml_to_parquet(tiny_mzml, parquet_output, compute_sha256=False)
+
+    assert "BEGIN IONS" in mgf_output.read_text()
+    assert "<mzML" in mzml_output.read_text()
+    with MzDuckFile.open(parquet_output) as db:
+        assert db.inspect()["spectrum_count"] == 2
+
+    with pytest.raises(UsageError):
+        to_mzml(tiny_mzduck, tmp_path / "invalid.mzML", mz_precision=16)
+
+    misleading_name = tmp_path / "duckdb-container.parquet"
+    misleading_name.write_bytes(Path(tiny_mzduck).read_bytes())
+    to_mgf(misleading_name, tmp_path / "misleading-name.mgf")
+
+
 def test_sql_queries_use_seconds(tiny_mzduck):
     with MzDuckFile.open(tiny_mzduck, read_only=True) as db:
         assert db.query("SELECT scan_number FROM mgf WHERE precursor_mz BETWEEN ? AND ?", [445.0, 446.0]).fetchall() == [(1,)]
@@ -98,7 +179,7 @@ def test_sql_queries_use_seconds(tiny_mzduck):
 def test_inspect_summary(tiny_mzduck):
     with MzDuckFile.open(tiny_mzduck, read_only=True) as db:
         summary = db.inspect()
-    assert summary["schema_version"] == "3"
+    assert summary["schema_version"] == "4"
     assert summary["source_filename"] == "tiny.mzML"
     assert summary["source_compression"] == "none"
     assert summary["spectrum_count"] == 2
@@ -204,5 +285,14 @@ def test_historical_v2_fixture_remains_readable():
 
 def test_importable_top_level_api_stays_available():
     module = importlib.import_module("mzduck")
-    for name in ("MzDuckFile", "from_mzml", "open", "to_mgf", "to_mzml", "AmbiguousLookupError"):
+    for name in (
+        "MzDuckFile",
+        "from_mzml",
+        "open",
+        "to_mgf",
+        "to_mzml",
+        "convert_mzml_to_parquet",
+        "convert_mzml_to_mgf_parquet",
+        "AmbiguousLookupError",
+    ):
         assert hasattr(module, name)

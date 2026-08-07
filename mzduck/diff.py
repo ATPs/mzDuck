@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 from lxml import etree
 
+from .errors import UsageError
 from .file import MzDuckFile
 from .import_v3 import convert_mzml_to_mzduck_v3, round_intensity_half_away_from_zero
 
@@ -185,7 +186,7 @@ class DiffOptions:
         for name in ("ppm", "atol", "rtol"):
             value = getattr(self, name)
             if value is not None and (not math.isfinite(float(value)) or float(value) < 0):
-                raise ValueError(f"{name} must be a finite non-negative number")
+                raise UsageError(f"{name} must be a finite non-negative number")
 
 
 def is_mzml(path):

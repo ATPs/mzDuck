@@ -9,9 +9,8 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .container import MANIFEST_NAME
 from .file import MzDuckFile, fetch_dicts, reconstruct_v3_id
-from .schema import schema_version, table_exists, validate_required_schema
+from .schema import quote_identifier, schema_version, table_exists, validate_required_schema
 
 
 @dataclass
@@ -109,12 +108,16 @@ def validate_v3(handle, report):
         validate_compact(conn, report)
         validate_rounded_intensity(handle, report)
         validate_array_precision(handle, report)
+        validate_manifest_relations(handle, report)
         return
     validate_dense_index(conn, "spectra", "spectrum_index", report)
     validate_dense_index(conn, "chromatograms", "chromatogram_index", report)
+    validate_dense_index(conn, "array_definitions", "definition_id", report)
+    validate_dense_index(conn, "import_issues", "issue_index", report)
     validate_unique_ids(handle, report)
     validate_ordinals(conn, report)
     validate_references(conn, report)
+    validate_parameter_references(conn, report)
     validate_arrays(conn, report)
     validate_rounded_intensity(handle, report)
     validate_array_precision(handle, report)
@@ -290,6 +293,11 @@ def validate_ordinals(conn, report):
         ("precursors", ["owner_kind", "owner_index"], "precursor_ordinal"),
         ("selected_ions", ["owner_kind", "owner_index", "precursor_ordinal"], "ion_ordinal"),
         ("products", ["owner_kind", "owner_index"], "product_ordinal"),
+        (
+            "entity_params",
+            ["context", "entity_index", "scope", "parent_ordinal", "owner_ordinal"],
+            "param_ordinal",
+        ),
     ]
     for table, keys, ordinal in groups:
         if not table_exists(conn, table):
@@ -302,22 +310,109 @@ def validate_ordinals(conn, report):
             count, distinct_count, low, high = row[-4:]
             if distinct_count != count or low != 0 or high != count - 1:
                 report.add("error", "non_dense_ordinal", f"{table}.{ordinal} is not dense for owner {row[:-4]}", context=table)
+    validate_binary_array_ordinals(conn, report)
+
+
+def validate_binary_array_ordinals(conn, report):
+    for context, primary_table, owner_kind, primary_roles in (
+        ("spectrum", "spectrum_data", 1, ("mz", "intensity")),
+        ("chromatogram", "chromatogram_data", 2, ("time", "intensity")),
+    ):
+        selects = []
+        if table_exists(conn, primary_table):
+            index = f"{context}_index"
+            selects.extend(
+                f"SELECT {index} AS owner_index, {role}_array_ordinal AS array_ordinal "
+                f"FROM {primary_table}"
+                for role in primary_roles
+            )
+        if table_exists(conn, "auxiliary_arrays"):
+            selects.append(
+                "SELECT owner_index, array_ordinal FROM auxiliary_arrays "
+                f"WHERE owner_kind={owner_kind}"
+            )
+        if not selects:
+            continue
+        rows = conn.execute(
+            "SELECT owner_index, COUNT(*), COUNT(DISTINCT array_ordinal), "
+            "MIN(array_ordinal), MAX(array_ordinal) FROM ("
+            + " UNION ALL ".join(selects)
+            + ") arrays GROUP BY owner_index"
+        ).fetchall()
+        for owner_index, count, distinct_count, low, high in rows:
+            if distinct_count != count or low != 0 or high != count - 1:
+                report.add(
+                    "error",
+                    "non_dense_ordinal",
+                    f"binary array ordinals are not unique and dense for {context} {owner_index}",
+                    context="auxiliary_arrays",
+                    entity_index=owner_index,
+                )
 
 
 def validate_references(conn, report):
     checks = [
-        ("spectrum_data", "spectrum_index", "spectra", "spectrum_index"),
-        ("scans", "spectrum_index", "spectra", "spectrum_index"),
-        ("scan_windows", "spectrum_index", "spectra", "spectrum_index"),
+        (
+            "spectrum_data",
+            "spectra",
+            "s.spectrum_index=t.spectrum_index",
+            "t.spectrum_index IS NULL",
+        ),
+        (
+            "chromatogram_data",
+            "chromatograms",
+            "s.chromatogram_index=t.chromatogram_index",
+            "t.chromatogram_index IS NULL",
+        ),
+        ("scans", "spectra", "s.spectrum_index=t.spectrum_index", "t.spectrum_index IS NULL"),
+        (
+            "scan_windows",
+            "scans",
+            "s.spectrum_index=t.spectrum_index AND s.scan_ordinal=t.scan_ordinal",
+            "t.spectrum_index IS NULL",
+        ),
+        (
+            "selected_ions",
+            "precursors",
+            "s.owner_kind=t.owner_kind AND s.owner_index=t.owner_index "
+            "AND s.precursor_ordinal=t.precursor_ordinal",
+            "t.owner_index IS NULL",
+        ),
     ]
-    for source, source_key, target, target_key in checks:
-        if not table_exists(conn, source) or not table_exists(conn, target):
-            continue
-        missing = conn.execute(
-            f"SELECT COUNT(*) FROM {source} s LEFT JOIN {target} t ON s.{source_key}=t.{target_key} WHERE t.{target_key} IS NULL"
-        ).fetchone()[0]
-        if missing:
-            report.add("error", "missing_reference", f"{missing} rows in {source} reference missing {target} rows", context=source)
+    for source, target, join, missing_where in checks:
+        if table_exists(conn, source) and table_exists(conn, target):
+            missing = conn.execute(
+                f"SELECT COUNT(*) FROM {source} s LEFT JOIN {target} t ON {join} "
+                f"WHERE {missing_where}"
+            ).fetchone()[0]
+            add_reference_issue(
+                report,
+                missing,
+                "missing_reference",
+                source,
+                f"rows in {source} reference missing {target} rows",
+            )
+
+    for parent, child, key in (
+        ("spectra", "spectrum_data", "spectrum_index"),
+        ("chromatograms", "chromatogram_data", "chromatogram_index"),
+    ):
+        if table_exists(conn, parent) and table_exists(conn, child):
+            invalid = conn.execute(
+                f"SELECT COUNT(*) FROM {parent} p LEFT JOIN ("
+                f"SELECT {key}, COUNT(*) AS child_count FROM {child} GROUP BY {key}"
+                f") c USING ({key}) WHERE COALESCE(c.child_count, 0) <> 1"
+            ).fetchone()[0]
+            add_reference_issue(
+                report,
+                invalid,
+                "primary_data_cardinality",
+                child,
+                f"{parent} rows do not have exactly one {child} row",
+            )
+
+    validate_owner_references(conn, report)
+    validate_array_definition_references(conn, report)
     if table_exists(conn, "precursors") and table_exists(conn, "spectra"):
         missing = conn.execute(
             "SELECT COUNT(*) FROM precursors p LEFT JOIN spectra s ON p.precursor_spectrum_index=s.spectrum_index WHERE p.precursor_spectrum_index IS NOT NULL AND s.spectrum_index IS NULL"
@@ -326,7 +421,279 @@ def validate_references(conn, report):
             report.add("error", "missing_precursor_reference", f"{missing} precursor spectrum references are missing")
 
 
+def add_reference_issue(report, count, code, context, message):
+    if count:
+        report.add("error", code, f"{count} {message}", context=context)
+
+
+def validate_owner_references(conn, report):
+    for table in ("precursors", "products", "auxiliary_arrays"):
+        if not table_exists(conn, table):
+            continue
+        invalid_kind = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE owner_kind NOT IN (1, 2)"
+        ).fetchone()[0]
+        add_reference_issue(
+            report,
+            invalid_kind,
+            "invalid_owner_kind",
+            table,
+            f"rows in {table} have an invalid owner_kind",
+        )
+        for owner_kind, target, key in (
+            (1, "spectra", "spectrum_index"),
+            (2, "chromatograms", "chromatogram_index"),
+        ):
+            if table_exists(conn, target):
+                missing = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} s LEFT JOIN {target} t "
+                    f"ON s.owner_index=t.{key} WHERE s.owner_kind=? AND t.{key} IS NULL",
+                    [owner_kind],
+                ).fetchone()[0]
+            else:
+                missing = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE owner_kind=?", [owner_kind]
+                ).fetchone()[0]
+            add_reference_issue(
+                report,
+                missing,
+                "missing_owner",
+                table,
+                f"rows in {table} reference missing {target} owners",
+            )
+    if table_exists(conn, "selected_ions"):
+        invalid_kind = conn.execute(
+            "SELECT COUNT(*) FROM selected_ions WHERE owner_kind NOT IN (1, 2)"
+        ).fetchone()[0]
+        add_reference_issue(
+            report,
+            invalid_kind,
+            "invalid_owner_kind",
+            "selected_ions",
+            "rows in selected_ions have an invalid owner_kind",
+        )
+
+
+def validate_array_definition_references(conn, report):
+    if not table_exists(conn, "array_definitions"):
+        return
+    for table, context, roles in (
+        ("spectrum_data", "spectrum", ("mz", "intensity")),
+        ("chromatogram_data", "chromatogram", ("time", "intensity")),
+    ):
+        if not table_exists(conn, table):
+            continue
+        for role in roles:
+            missing = conn.execute(
+                f"SELECT COUNT(*) FROM {table} s LEFT JOIN array_definitions d "
+                f"ON s.{role}_definition_id=d.definition_id "
+                f"WHERE s.{role}_definition_id IS NOT NULL "
+                "AND (d.definition_id IS NULL OR d.context<>? OR d.role<>?)",
+                [context, role],
+            ).fetchone()[0]
+            add_reference_issue(
+                report,
+                missing,
+                "array_definition_reference",
+                table,
+                f"{role} arrays in {table} reference missing or incompatible definitions",
+            )
+    if table_exists(conn, "auxiliary_arrays"):
+        missing = conn.execute(
+            "SELECT COUNT(*) FROM auxiliary_arrays a LEFT JOIN array_definitions d "
+            "USING (definition_id) WHERE d.definition_id IS NULL OR "
+            "d.context<>CASE a.owner_kind WHEN 1 THEN 'spectrum' WHEN 2 THEN 'chromatogram' END"
+        ).fetchone()[0]
+        add_reference_issue(
+            report,
+            missing,
+            "array_definition_reference",
+            "auxiliary_arrays",
+            "auxiliary arrays reference missing or incompatible definitions",
+        )
+
+
+def validate_parameter_references(conn, report):
+    if not table_exists(conn, "entity_params"):
+        return
+    valid_scopes = (
+        "spectrum",
+        "chromatogram",
+        "scan_list",
+        "scan",
+        "scan_window",
+        "precursor",
+        "activation",
+        "isolation_window",
+        "selected_ion",
+        "product",
+        "product_isolation_window",
+        "binary_array",
+    )
+    invalid_context = conn.execute(
+        "SELECT COUNT(*) FROM entity_params WHERE context NOT IN ('spectrum', 'chromatogram')"
+    ).fetchone()[0]
+    add_reference_issue(
+        report,
+        invalid_context,
+        "invalid_parameter_context",
+        "entity_params",
+        "parameters have an invalid context",
+    )
+    invalid_scope = conn.execute(
+        "SELECT COUNT(*) FROM entity_params WHERE scope NOT IN ("
+        + ", ".join("?" for _ in valid_scopes)
+        + ")",
+        list(valid_scopes),
+    ).fetchone()[0]
+    add_reference_issue(
+        report,
+        invalid_scope,
+        "invalid_parameter_scope",
+        "entity_params",
+        "parameters have an invalid scope",
+    )
+    for context, target, key in (
+        ("spectrum", "spectra", "spectrum_index"),
+        ("chromatogram", "chromatograms", "chromatogram_index"),
+    ):
+        if table_exists(conn, target):
+            missing = conn.execute(
+                f"SELECT COUNT(*) FROM entity_params p LEFT JOIN {target} t "
+                f"ON p.entity_index=t.{key} WHERE p.context=? AND t.{key} IS NULL",
+                [context],
+            ).fetchone()[0]
+        else:
+            missing = conn.execute(
+                "SELECT COUNT(*) FROM entity_params WHERE context=?", [context]
+            ).fetchone()[0]
+        add_reference_issue(
+            report,
+            missing,
+            "missing_parameter_owner",
+            "entity_params",
+            f"{context} parameters reference missing entities",
+        )
+
+    scope_checks = [
+        (
+            "spectrum",
+            "p.context='spectrum' AND p.parent_ordinal IS NULL "
+            "AND p.owner_ordinal IS NULL",
+        ),
+        (
+            "chromatogram",
+            "p.context='chromatogram' AND p.parent_ordinal IS NULL "
+            "AND p.owner_ordinal IS NULL",
+        ),
+        (
+            "scan_list",
+            "p.context='spectrum' AND p.parent_ordinal IS NULL "
+            "AND p.owner_ordinal IS NULL",
+        ),
+        (
+            "scan",
+            (
+                "p.context='spectrum' AND p.parent_ordinal IS NULL "
+                "AND EXISTS (SELECT 1 FROM scans s "
+                "WHERE s.spectrum_index=p.entity_index AND s.scan_ordinal=p.owner_ordinal)"
+                if table_exists(conn, "scans")
+                else "FALSE"
+            ),
+        ),
+        (
+            "scan_window",
+            (
+                "p.context='spectrum' AND EXISTS (SELECT 1 FROM scan_windows w "
+                "WHERE w.spectrum_index=p.entity_index AND w.scan_ordinal=p.parent_ordinal "
+                "AND w.window_ordinal=p.owner_ordinal)"
+                if table_exists(conn, "scan_windows")
+                else "FALSE"
+            ),
+        ),
+    ]
+    precursor_predicate = (
+        (
+            "p.parent_ordinal IS NULL AND EXISTS (SELECT 1 FROM precursors x WHERE "
+            "x.owner_kind=CASE p.context WHEN 'spectrum' THEN 1 WHEN 'chromatogram' THEN 2 END "
+            "AND x.owner_index=p.entity_index AND x.precursor_ordinal=p.owner_ordinal)"
+        )
+        if table_exists(conn, "precursors")
+        else "FALSE"
+    )
+    for scope in ("precursor", "activation", "isolation_window"):
+        scope_checks.append((scope, precursor_predicate))
+    scope_checks.append(
+        (
+            "selected_ion",
+            (
+                "EXISTS (SELECT 1 FROM selected_ions i WHERE "
+                "i.owner_kind=CASE p.context WHEN 'spectrum' THEN 1 WHEN 'chromatogram' THEN 2 END "
+                "AND i.owner_index=p.entity_index AND i.precursor_ordinal=p.parent_ordinal "
+                "AND i.ion_ordinal=p.owner_ordinal)"
+                if table_exists(conn, "selected_ions")
+                else "FALSE"
+            ),
+        )
+    )
+    product_predicate = (
+        (
+            "p.parent_ordinal IS NULL AND EXISTS (SELECT 1 FROM products x WHERE "
+            "x.owner_kind=CASE p.context WHEN 'spectrum' THEN 1 WHEN 'chromatogram' THEN 2 END "
+            "AND x.owner_index=p.entity_index AND x.product_ordinal=p.owner_ordinal)"
+        )
+        if table_exists(conn, "products")
+        else "FALSE"
+    )
+    scope_checks.extend(
+        [("product", product_predicate), ("product_isolation_window", product_predicate)]
+    )
+    binary_predicates = []
+    if table_exists(conn, "auxiliary_arrays"):
+        binary_predicates.append(
+            "EXISTS (SELECT 1 FROM auxiliary_arrays a WHERE "
+            "a.owner_kind=CASE p.context WHEN 'spectrum' THEN 1 WHEN 'chromatogram' THEN 2 END "
+            "AND a.owner_index=p.entity_index AND a.array_ordinal=p.owner_ordinal)"
+        )
+    if table_exists(conn, "spectrum_data"):
+        binary_predicates.append(
+            "p.context='spectrum' AND EXISTS (SELECT 1 FROM spectrum_data d "
+            "WHERE d.spectrum_index=p.entity_index AND p.owner_ordinal IN "
+            "(d.mz_array_ordinal, d.intensity_array_ordinal))"
+        )
+    if table_exists(conn, "chromatogram_data"):
+        binary_predicates.append(
+            "p.context='chromatogram' AND EXISTS (SELECT 1 FROM chromatogram_data d "
+            "WHERE d.chromatogram_index=p.entity_index AND p.owner_ordinal IN "
+            "(d.time_array_ordinal, d.intensity_array_ordinal))"
+        )
+    if binary_predicates:
+        scope_checks.append(
+            ("binary_array", "p.parent_ordinal IS NULL AND (" + " OR ".join(binary_predicates) + ")")
+        )
+    for scope, predicate in scope_checks:
+        missing = conn.execute(
+            f"SELECT COUNT(*) FROM entity_params p WHERE p.scope=? AND NOT ({predicate})",
+            [scope],
+        ).fetchone()[0]
+        add_reference_issue(
+            report,
+            missing,
+            "missing_parameter_structure",
+            "entity_params",
+            f"{scope} parameters reference missing structural owners",
+        )
+
+
 def validate_arrays(conn, report):
+    if not table_exists(conn, "array_definitions"):
+        if table_exists(conn, "spectrum_data") or table_exists(conn, "chromatogram_data"):
+            report.add(
+                "error",
+                "missing_array_definitions",
+                "normalized primary arrays require array_definitions",
+            )
+        return
     for table, index, roles in (
         ("spectrum_data", "spectrum_index", ("mz", "intensity")),
         ("chromatogram_data", "chromatogram_index", ("time", "intensity")),
@@ -413,28 +780,64 @@ def validate_manifest_relations(handle, report):
     manifest = handle.manifest
     if manifest is None:
         raw = handle.metadata().get("mzduck_manifest")
+        if raw is None:
+            report.add("error", "missing_manifest", "DuckDB mzduck_manifest is missing")
+            return
         try:
             manifest = json.loads(raw or "")
-        except json.JSONDecodeError:
+        except (TypeError, json.JSONDecodeError):
             report.add("error", "manifest_json", "DuckDB mzduck_manifest is invalid JSON")
             return
-    declared = {row["name"]: row for row in manifest.get("relations", [])}
+    if not isinstance(manifest, dict):
+        report.add("error", "manifest_json", "mzDuck manifest must be a JSON object")
+        return
+    relations = manifest.get("relations")
+    if not isinstance(relations, list):
+        report.add("error", "manifest_relations", "mzDuck manifest relations must be a list")
+        return
+    names = [row.get("name") for row in relations if isinstance(row, dict)]
+    if len(names) != len(relations) or any(not name for name in names):
+        report.add("error", "manifest_relations", "mzDuck manifest contains an invalid relation entry")
+        return
+    if len(set(names)) != len(names):
+        report.add("error", "manifest_duplicate_relation", "mzDuck manifest contains duplicate relation names")
+    declared = {row["name"]: row for row in relations}
     actual = {
-        row[0]: row[1]
+        row[0]: str(row[1]).upper()
         for row in handle.conn.execute(
             "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema='main'"
         ).fetchall()
     }
+    metadata_version = handle.metadata().get("schema_version")
+    manifest_version = (manifest.get("format") or {}).get("schema_version")
+    if str(manifest_version) != str(metadata_version):
+        report.add(
+            "error",
+            "manifest_schema_version",
+            f"manifest schema version {manifest_version!r} does not match metadata {metadata_version!r}",
+        )
     for name, relation in declared.items():
-        if relation.get("required") and name not in actual:
-            report.add("error", "manifest_missing_relation", f"required relation {name} is missing")
+        if name not in actual:
+            report.add("error", "manifest_missing_relation", f"declared relation {name} is missing")
             continue
         if name in actual:
-            count = handle.conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-            if int(relation.get("row_count", -1)) != int(count):
+            count = handle.conn.execute(
+                f"SELECT COUNT(*) FROM {quote_identifier(name)}"
+            ).fetchone()[0]
+            try:
+                declared_count = int(relation.get("row_count", -1))
+            except (TypeError, ValueError):
+                declared_count = -1
+            if declared_count != int(count):
                 report.add("error", "manifest_row_count", f"manifest row count for {name} is {relation.get('row_count')}, actual {count}")
-
-
+    profile = handle.metadata().get("profile") or "full"
+    allowed_derived = {"mgf"} if handle.manifest is not None and profile == "full" else set()
+    for name in sorted(set(actual) - set(declared) - allowed_derived):
+        report.add(
+            "error",
+            "manifest_undeclared_relation",
+            f"actual relation {name} is not declared in the manifest",
+        )
 def validate_compact(conn, report):
     validate_dense_index(conn, "mgf", "spectrum_index", report)
     if not table_exists(conn, "mgf"):

@@ -1,11 +1,15 @@
 """mzDuck: DuckDB-backed storage for mzML spectra and chromatograms."""
 
-__version__ = "0.2.3"
+from pathlib import Path
+
+__version__ = "0.2.4"
 
 from .file import AmbiguousLookupError, MzDuckFile
 from .examples import example_data_path
 from .diff import diff_paths
 from .validation import validate_path
+from .export_mgf import export_mgf_parquet, is_parquet_file
+from .import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
 
 
 def from_mzml(
@@ -69,21 +73,32 @@ def open(path, read_only=True):
     return MzDuckFile.open(path, read_only=read_only)
 
 
-def to_mgf(mzduck_path, output_path):
-    """Export an mzDuck file to MGF."""
-    handle = MzDuckFile.open(mzduck_path, read_only=True)
+def to_mgf(source_path, output_path, *, overwrite=False):
+    """Export an mzDuck container or self-describing MGF Parquet file to MGF."""
+    source = Path(source_path)
+    if is_parquet_file(source):
+        return export_mgf_parquet(source, output_path, overwrite=overwrite)
+    handle = MzDuckFile.open(source, read_only=True)
     try:
-        return handle.to_mgf(output_path)
+        return handle.to_mgf(output_path, overwrite=overwrite)
     finally:
         handle.close()
 
 
-def to_mzml(mzduck_path, output_path, *, mz_precision=None, intensity_precision=None):
+def to_mzml(
+    mzduck_path,
+    output_path,
+    *,
+    overwrite=False,
+    mz_precision=None,
+    intensity_precision=None,
+):
     """Export an mzDuck file to mzML."""
     handle = MzDuckFile.open(mzduck_path, read_only=True)
     try:
         return handle.to_mzml(
             output_path,
+            overwrite=overwrite,
             mz_precision=mz_precision,
             intensity_precision=intensity_precision,
         )
@@ -97,6 +112,8 @@ __all__ = [
     "__version__",
     "example_data_path",
     "diff_paths",
+    "convert_mzml_to_mgf_parquet",
+    "convert_mzml_to_parquet",
     "from_mzml",
     "open",
     "to_mgf",

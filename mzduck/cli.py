@@ -10,7 +10,8 @@ from pathlib import Path
 import duckdb
 
 from . import __version__
-from .export_mgf import export_mgf_parquet
+from .errors import UsageError
+from .export_mgf import export_mgf_parquet, is_parquet_file
 from .diff import diff_paths, format_diff_text
 from .file import MzDuckFile
 from .import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
@@ -21,110 +22,7 @@ class HelpFormatter(argparse.RawDescriptionHelpFormatter, argparse.ArgumentDefau
     """Keep examples readable while still showing defaults."""
 
 
-MAIN_DESCRIPTION = """\
-mzDuck stores centroid mzML spectra in a compact relational container.
-
-The default container is DuckDB-backed `.mzduck`, but `mzduck convert` can also
-write physical tables as Parquet files in a folder or in an uncompressed zip,
-and `mzduck mzml-mgf` can write one self-describing single-file MGF parquet.
-The v2 layout stores MS2 payload in a physical `mgf` table, keeps richer mzML
-detail in `ms2_spectra` when requested, stores sparse exact fallbacks only when
-reconstruction is not exact, and writes DuckDB output through a fresh-file
-compact-copy step so the final file stays small.
-"""
-
-
-MAIN_EPILOG = """\
-Layout:
-  run_metadata
-    run-level provenance, header fragments, templates, filter-string policy,
-    counts, table registry, `container_format`, and `source_compression`.
-  mgf
-    physical MS2 payload table. It stores scan_number, source order, RT,
-    precursor payload, and peak arrays.
-  ms1_spectra
-    physical MS1 spectra plus arrays when MS1 is included.
-  ms2_spectra
-    physical MS2 detail-only table keyed by scan_number. It stores mzML detail
-    that is not part of the MGF-native payload.
-  spectrum_text_overrides
-    sparse exact text fallbacks for native_id, spectrum_ref, and filter_string.
-    Empty optional tables are omitted from final output.
-  spectrum_extra_params
-    mzML params not covered by typed columns, grouped by scope.
-    Empty optional tables are omitted from final output.
-
-Reconstructed vs stored fields:
-  TITLE is always derived from run metadata plus scan_number/charge.
-  native_id and spectrum_ref use run-level templates when exact; otherwise
-  mzDuck stores only the original rows that need exact fallback.
-  filter_string uses per-run encoder detection. An encoder is accepted only
-  when it reproduces every selected spectrum exactly. If not, mzDuck stores the
-  original strings instead of inventing an approximate rule.
-  In `--ms2-mgf-only`, only the MGF-native payload is stored. That mode keeps
-  `run_metadata` plus physical `mgf` and intentionally omits richer mzML
-  detail tables.
-
-Compaction:
-  mzDuck writes DuckDB output to a staging database and then copies into a
-  fresh final file. Parquet output modes export only physical relations that
-  are actually present, and empty optional tables are omitted there too.
-
-Round-trip scope:
-  mzDuck targets semantic round-trip for supported centroid mzML content.
-  Exported mzML is not expected to be byte-identical XML, but typed fields,
-  templates, exact text overrides, and stored extra params are used to keep the
-  reconstructed spectra faithful to the source run when detail tables are
-  present. `--ms2-mgf-only` preserves the MGF-native contract, not full mzML
-  detail.
-
-Examples:
-  mzduck convert input.mzML -o output.mzduck --overwrite
-  mzduck convert input.mzML.gz -o output.mzduck --overwrite
-  mzduck convert input.mzML.gz -o out-dir --parquet --overwrite
-  mzduck convert input.mzML.gz -o out.parquet.zip --parquet-zip --overwrite
-  mzduck convert input.withMS1.mzML -o output.mzduck --index-scan
-  mzduck convert input.mzML -o output.mzduck --ms2-mgf-only --start-scan 100 --end-scan 500
-  mzduck convert input.withMS1.mzML -o ms1-only.mzduck --ms1-only
-  mzduck convert input.withMS1.mzML -o ms2-only.mzduck --ms2-only
-  mzduck convert mzduck/example_data/tiny.mzML -o /tmp/tiny.mzduck --batch-size 1 --no-sha256
-  mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
-  mzduck inspect /tmp/tiny.mzduck --json
-  mzduck export-mgf /tmp/tiny.mzduck -o /tmp/tiny.mgf --overwrite
-  mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.mzML --mz64 --inten32 --overwrite
-  mzduck export-mzml /tmp/tiny.mzduck -o /tmp/tiny.float32.mzML --32 --overwrite
-
-Output paths:
-  Commands that write files accept either a positional output path or -o/--out.
-  For example, these are equivalent:
-    mzduck convert input.mzML output.mzduck
-    mzduck convert input.mzML -o output.mzduck
-
-mzML precision flags for export-mzml:
-  --32       write both m/z and intensity binary arrays as 32-bit floats
-  --64       write both m/z and intensity binary arrays as 64-bit floats
-  --mz32     write only m/z arrays as 32-bit floats
-  --mz64     write only m/z arrays as 64-bit floats
-  --inten32  write only intensity arrays as 32-bit floats
-  --inten64  write only intensity arrays as 64-bit floats
-
-Defaults:
-  Default convert mode keeps physical `mgf`, detail `ms2_spectra`, MS1 when
-  present, MSn when present, run_metadata, and non-empty fallback tables.
-  --ms2-only keeps `run_metadata`, physical `mgf`, detail `ms2_spectra`, and
-  any non-empty fallback tables.
-  --ms2-mgf-only keeps only `run_metadata` and physical `mgf`.
-  --index-scan creates `idx_mgf_scan_number` on `mgf(scan_number)` so exact
-  scan lookups stay fast.
-  mzml-mgf writes a single self-describing parquet file that includes the MGF
-  payload plus derived `title` and second-based `rt_seconds`. In that parquet,
-  `title` stores the file-name title source, and export-mgf reconstructs the
-  full per-spectrum TITLE from title + scan_number + charge.
-  mzDuck stores peak arrays in the source dtype where possible.
-  mzML export defaults to the stored/source dtype unless precision flags are used.
-"""
-
-# Schema-v3 summary shown by the top-level help. Detailed relation semantics live
+# Schema-v4 summary shown by the top-level help. Detailed relation semantics live
 # in design/design.md and are intentionally not duplicated in every subcommand.
 MAIN_DESCRIPTION = """\
 mzDuck converts mzML mass-spectrometry data into compact, queryable DuckDB or
@@ -375,12 +273,12 @@ Examples:
 
 Notes:
   This command writes one parquet file, not a parquet container. The output
-  includes the physical MGF payload columns plus derived `title` and
-  second-based `rt_seconds`. Specify the output path with the positional
+  includes `spectrum_index`, the physical MGF payload columns, derived `title`,
+  and second-based `rt_seconds`. Specify the output path with the positional
   argument or -o/--out; no default output path is inferred. The `title` column
-  stores the file-name title source only;
-  export-mgf reconstructs the full per-spectrum TITLE from title,
-  scan_number, and charge, so no separate run_metadata file is needed.
+  stores the file-name title source only. export-mgf uses a unique scan number
+  for TITLE identity and falls back to `spectrum_index` when scans are missing
+  or duplicated, so no separate run_metadata file is needed.
   `mzduck convert --parquet` still writes physical relations as-is.
 """,
     )
@@ -720,7 +618,7 @@ def main(argv=None):
         if args.command == "export-mgf":
             output = resolve_output(args, "output_mgf", parser)
             input_path = Path(args.input_source)
-            if input_path.name.lower().endswith(".parquet"):
+            if is_parquet_file(input_path):
                 export_mgf_parquet(
                     input_path,
                     output,
@@ -771,6 +669,9 @@ def main(argv=None):
             )
             print(json.dumps(report.as_dict(), indent=2, sort_keys=True) if args.json else format_diff_text(report))
             return 0 if report.equal else 1
+    except UsageError as exc:
+        print(f"mzduck: error: {exc}", file=sys.stderr)
+        return 2
     except (FileNotFoundError, PermissionError, OSError, duckdb.Error) as exc:
         print(f"mzduck: error: {exc}", file=sys.stderr)
         return 2

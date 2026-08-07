@@ -5,13 +5,17 @@ import zipfile
 
 import duckdb
 import pytest
+from lxml import etree
 
-from mzduck import MzDuckFile
+from mzduck import MzDuckFile, convert_mzml_to_mgf_parquet as public_mzml_to_mgf
+from mzduck import to_mgf
 from mzduck.cli import main
+from mzduck.errors import UsageError
 from mzduck.import_mzml import convert_mzml_to_mgf_parquet
 
 
 MGF_PARQUET_COLUMNS = [
+    "spectrum_index",
     "scan_number",
     "source_index",
     "precursor_mz",
@@ -70,6 +74,15 @@ def parquet_kv_metadata(path):
         }
     finally:
         conn.close()
+
+
+def rewrite_spectrum_ids(source, output, ids):
+    tree = etree.parse(str(source))
+    spectra = tree.xpath("//*[local-name()='spectrum']")
+    assert len(spectra) == len(ids)
+    for spectrum, native_id in zip(spectra, ids):
+        spectrum.set("id", native_id)
+    tree.write(str(output), xml_declaration=True, encoding="utf-8")
 
 
 def test_cli_convert_parquet_directory_omits_empty_tables(tiny_mzml, tmp_path):
@@ -247,6 +260,7 @@ def test_cli_mzml_mgf_writes_single_self_describing_parquet(tiny_mzml, tmp_path)
     assert parquet_format_version(output) == 2
     assert parquet_kv_metadata(output) == {
         "mzduck_intensity_dtype": "float32",
+        "mzduck_mgf_schema_version": "2",
         "mzduck_mz_dtype": "float32",
         "mzduck_parquet_version": "v2",
         "mzduck_round_intensity": "true",
@@ -273,6 +287,7 @@ def test_cli_mzml_mgf_can_disable_parquet_v2_and_intensity_rounding(tiny_mzml, t
     assert parquet_format_version(output) == 1
     assert parquet_kv_metadata(output) == {
         "mzduck_intensity_dtype": "float32",
+        "mzduck_mgf_schema_version": "2",
         "mzduck_mz_dtype": "float32",
         "mzduck_parquet_version": "v1",
         "mzduck_round_intensity": "false",
@@ -313,6 +328,106 @@ def test_python_mzml_mgf_precision_arguments(tiny_mzml, tmp_path):
     assert types["intensity_array"] == "FLOAT[]"
 
 
+def test_python_mzml_mgf_rejects_invalid_compression(tiny_mzml, tmp_path):
+    with pytest.raises(UsageError, match="compression must be one of"):
+        public_mzml_to_mgf(
+            tiny_mzml,
+            tmp_path / "invalid-compression.mgf.parquet",
+            compression="auto",
+        )
+
+
+def test_mgf_parquet_export_detects_content_without_parquet_suffix(
+    tiny_mzml, tmp_path
+):
+    parquet = tmp_path / "custom-name.data"
+    python_output = tmp_path / "python.mgf"
+    cli_output = tmp_path / "cli.mgf"
+    public_mzml_to_mgf(tiny_mzml, parquet)
+
+    to_mgf(parquet, python_output)
+    assert main(["export-mgf", str(parquet), "-o", str(cli_output)]) == 0
+
+    assert "BEGIN IONS" in python_output.read_text()
+    assert cli_output.read_text() == python_output.read_text()
+
+
+@pytest.mark.parametrize(
+    ("native_ids", "scan_value"),
+    [
+        (["index=0", "index=1"], None),
+        (["file=0 scan=7", "file=1 scan=7"], 7),
+    ],
+)
+def test_mgf_parquet_titles_fall_back_to_spectrum_index(
+    tiny_mzml, tmp_path, native_ids, scan_value
+):
+    source = tmp_path / "identity.mzML"
+    parquet = tmp_path / "identity.mgf.parquet"
+    output = tmp_path / "identity.mgf"
+    rewrite_spectrum_ids(tiny_mzml, source, native_ids)
+
+    public_mzml_to_mgf(source, parquet)
+    to_mgf(parquet, output)
+
+    assert parquet_scalar(
+        parquet,
+        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE spectrum_index IN (0, 1)",
+    ) == 2
+    scans = parquet_scalar(
+        parquet,
+        "SELECT COUNT(*) FROM read_parquet('{path}') WHERE scan_number IS NULL",
+    )
+    assert scans == (2 if scan_value is None else 0)
+    titles = [line for line in output.read_text().splitlines() if line.startswith("TITLE=")]
+    assert titles == ["TITLE=identity.0.0.2", "TITLE=identity.1.1.3"]
+
+
+def test_mgf_parquet_legacy_source_index_fallback(tiny_mzml, tmp_path):
+    current = tmp_path / "current.mgf.parquet"
+    legacy = tmp_path / "legacy.mgf.parquet"
+    output = tmp_path / "legacy.mgf"
+    public_mzml_to_mgf(tiny_mzml, current)
+    conn = duckdb.connect()
+    try:
+        current_sql = str(current).replace("'", "''")
+        legacy_sql = str(legacy).replace("'", "''")
+        conn.execute(
+            f"COPY (SELECT * EXCLUDE (spectrum_index) FROM read_parquet('{current_sql}')) "
+            f"TO '{legacy_sql}' (FORMAT PARQUET)"
+        )
+    finally:
+        conn.close()
+
+    to_mgf(legacy, output)
+
+    titles = [line for line in output.read_text().splitlines() if line.startswith("TITLE=")]
+    assert titles == ["TITLE=current.1.1.2", "TITLE=current.2.2.3"]
+
+
+def test_mgf_parquet_preserves_complete_legacy_titles(tiny_mzml, tmp_path):
+    current = tmp_path / "current.mgf.parquet"
+    legacy = tmp_path / "complete-title.mgf.parquet"
+    output = tmp_path / "complete-title.mgf"
+    public_mzml_to_mgf(tiny_mzml, current)
+    conn = duckdb.connect()
+    try:
+        current_sql = str(current).replace("'", "''")
+        legacy_sql = str(legacy).replace("'", "''")
+        conn.execute(
+            f"COPY (SELECT * REPLACE (title || '.' || scan_number || '.' || "
+            f"scan_number || '.' || precursor_charge AS title) "
+            f"FROM read_parquet('{current_sql}')) TO '{legacy_sql}' (FORMAT PARQUET)"
+        )
+    finally:
+        conn.close()
+
+    to_mgf(legacy, output)
+
+    titles = [line for line in output.read_text().splitlines() if line.startswith("TITLE=")]
+    assert titles == ["TITLE=current.1.1.2", "TITLE=current.2.2.3"]
+
+
 def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_path):
     output = tmp_path / "window.mgf.parquet"
 
@@ -342,6 +457,10 @@ def test_cli_mzml_mgf_supports_gzip_input_and_scan_windows(tiny_mzml_gz, tmp_pat
         output,
         "SELECT title FROM read_parquet('{path}')",
     ) == "window"
+    assert parquet_scalar(
+        output,
+        "SELECT spectrum_index FROM read_parquet('{path}')",
+    ) == 0
 
 
 def test_cli_mzml_mgf_normalizes_invalid_charge_to_zero(

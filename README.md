@@ -12,7 +12,7 @@ The project is intentionally practical: a single-file primary container, a Pytho
 - SQL-native workflow: query normalized spectrum, scan, precursor, chromatogram, parameter, and array relations directly.
 - High-fidelity scope: schema v4 supports centroid/profile spectra, mixed polarity, chromatograms, one-to-many structures, and arbitrary binary arrays.
 - Practical round-trip story: export MGF or semantic mzML from the same stored file.
-- Compact storage: v3 interns repeated definitions, uses exact-or-rule text reconstruction, and keeps a dedicated physical MGF-compact profile.
+- Compact storage: the normalized schema interns repeated definitions, uses exact-or-rule text reconstruction, and keeps a dedicated physical MGF-compact profile.
 
 ## mzDuck vs mzPeak
 
@@ -85,10 +85,20 @@ python -m mzduck --help
 ## Python Package Usage
 
 `mzDuck` can be used either as a CLI or as an importable Python package.
-The public top-level API is:
+The public top-level API includes container access, conversion, export,
+validation, and semantic diff helpers:
 
 ```python
-from mzduck import MzDuckFile, diff_paths, from_mzml, validate_path
+from mzduck import (
+    MzDuckFile,
+    convert_mzml_to_mgf_parquet,
+    convert_mzml_to_parquet,
+    diff_paths,
+    from_mzml,
+    to_mgf,
+    to_mzml,
+    validate_path,
+)
 ```
 
 ### Convert and inspect from Python
@@ -146,7 +156,8 @@ with MzDuckFile.open("output.mzduck") as db:
 from mzduck import to_mgf, to_mzml
 
 to_mgf("output.mzduck", "output.mgf")
-to_mzml("output.mzduck", "roundtrip.mzML")
+to_mgf("output.mgf.parquet", "from-parquet.mgf", overwrite=True)
+to_mzml("output.mzduck", "roundtrip.mzML", overwrite=True)
 ```
 
 ## Quick Start
@@ -261,7 +272,7 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 - `--ms2-mgf-only`, `--ms2-only`, and `--ms1-only` are mutually exclusive.
 - `--no-ms1` cannot be combined with `--ms1-only`.
 - `--start-scan` cannot be greater than `--end-scan`.
-- In the full profile, `mgf` is a derived compatibility view over normalized v3 relations.
+- In the full profile, `mgf` is a derived compatibility view over normalized v4 relations.
 - Intensity rounding changes arrays only. TIC, base-peak intensity, precursor intensity, and other scalar metadata retain their source values.
 - m/z and intensity precision applies to spectrum, chromatogram, and auxiliary arrays. Raw/ASCII arrays and unrelated array roles are retained unchanged.
 
@@ -294,9 +305,9 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 #### Notes
 
 - This command writes one Parquet file, not a Parquet container.
-- The output contains nine columns: `scan_number`, `source_index`, precursor fields, `title`, second-based `rt_seconds`, and the m/z/intensity arrays. It does not include `rt` or `rt_unit`.
-- The stored `title` column contains only the file-name title source; `export-mgf` reconstructs the full per-spectrum `TITLE` from `title + scan_number + charge`.
-- Default 0.2.3 MGF Parquet files use `FLOAT[]` for both peak-array columns. Readers that require `DOUBLE[]` should use `--mz64 --inten64`.
+- Schema-version 2 MGF Parquet output contains ten columns: `spectrum_index`, `scan_number`, `source_index`, precursor fields, `title`, second-based `rt_seconds`, and the m/z/intensity arrays. It records `mzduck_mgf_schema_version=2` and does not include `rt` or `rt_unit`.
+- The stored `title` column contains only the file-name title source. `export-mgf` uses a unique non-null `scan_number` in `TITLE`; missing or duplicated scans fall back to the unique dense `spectrum_index`. Older nine-column files fall back to `source_index`, and already-complete legacy titles are preserved.
+- Default 0.2.4 MGF Parquet files use `FLOAT[]` for both peak-array columns. Readers that require `DOUBLE[]` should use `--mz64 --inten64`.
 
 ### `mzduck export-mgf`
 
@@ -320,6 +331,7 @@ mzduck export-mgf input.mgf.parquet -o output.mgf --overwrite
 
 - `.mzduck` export uses the physical `mgf` table and reconstructs `TITLE` from run metadata.
 - Parquet input is supported only for the self-describing `*.mgf.parquet` files produced by `mzduck mzml-mgf`.
+- Input format detection uses file content, so custom filenames work and a `.parquet` suffix alone does not change how a DuckDB container is opened.
 
 ### `mzduck export-mzml`
 
@@ -379,7 +391,7 @@ mzduck inspect input.mzduck --json
 
 ## Storage Model
 
-Schema v3 separates spectra and primary arrays, scans and windows, chromatograms and arrays, shared precursors/selected ions/products, interned array definitions, auxiliary arrays, typed parameters, and structured import issues. Full DuckDB files expose `mgf` as a view. `--ms2-mgf-only` stores a physical `mgf` table plus metadata and issues.
+Schema v4 separates spectra and primary arrays, scans and windows, chromatograms and arrays, shared precursors/selected ions/products, interned array definitions, auxiliary arrays, typed parameters, and structured import issues. Full DuckDB files expose `mgf` as a view. `--ms2-mgf-only` stores a physical `mgf` table plus metadata and issues.
 
 Parquet containers include a checksummed `mzduck_manifest.json` and omit empty optional relations. See [design/design.md](design/design.md) for the complete relation and compatibility contract.
 
@@ -414,7 +426,7 @@ If no exact rule exists, `mzDuck` stores the original strings instead of inventi
 ### Inspect the MGF-native MS2 payload
 
 ```sql
-SELECT scan_number, source_index, rt, precursor_mz, precursor_charge
+SELECT scan_number, source_index, rt_seconds, precursor_mz, precursor_charge
 FROM mgf
 ORDER BY source_index;
 ```
@@ -446,17 +458,17 @@ ORDER BY m.source_index;
 ### Build a simple extracted ion chromatogram
 
 ```sql
-SELECT rt, SUM(p.intensity) AS xic
+SELECT rt_seconds, SUM(p.intensity) AS xic
 FROM (
   SELECT
-    rt,
+    rt_seconds,
     UNNEST(mz_array) AS mz,
     UNNEST(intensity_array) AS intensity
   FROM mgf
 ) AS p
 WHERE p.mz BETWEEN 499.5 AND 500.5
-GROUP BY rt
-ORDER BY rt;
+GROUP BY rt_seconds
+ORDER BY rt_seconds;
 ```
 
 ### Find stored exact text fallbacks

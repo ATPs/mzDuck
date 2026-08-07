@@ -13,6 +13,7 @@ from pathlib import Path
 import duckdb
 
 from .container import MANIFEST_NAME
+from .errors import UsageError
 from .import_v3 import convert_mzml_to_mzduck_v3
 from .schema_v3 import relation_schema_sha256 as relation_schema_sha256_v3
 from .schema_v3 import relation_spec as relation_spec_v3
@@ -35,7 +36,7 @@ def convert_mzml_to_parquet_v3(
     **import_options,
 ):
     if indexes:
-        raise ValueError("physical indexes are unavailable for Parquet containers")
+        raise UsageError("physical indexes are unavailable for Parquet containers")
     output = Path(output_path)
     if output.exists() and not overwrite:
         raise FileExistsError(f"Output already exists: {output}")
@@ -58,7 +59,7 @@ def convert_mzml_to_parquet_v3(
             **import_options,
         )
         staging_dir.mkdir()
-        manifest = export_database_to_parquet(
+        export_database_to_parquet(
             temporary_db,
             staging_dir,
             container_kind="parquet-zip" if zip_output else "parquet",
@@ -181,9 +182,13 @@ def copy_query(conn, query, path, compression, level, parquet_v2=True):
 
 def validate_parquet_compression(compression, level):
     if compression not in {"zstd", "uncompressed"}:
-        raise ValueError("parquet_compression must be zstd or uncompressed")
-    if int(level) < 0:
-        raise ValueError("parquet_compression_level must be non-negative")
+        raise UsageError("parquet_compression must be zstd or uncompressed")
+    try:
+        level = int(level)
+    except (TypeError, ValueError) as exc:
+        raise UsageError("parquet_compression_level must be an integer") from exc
+    if level < 0:
+        raise UsageError("parquet_compression_level must be non-negative")
 
 
 def parquet_row_count(path):

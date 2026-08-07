@@ -91,6 +91,34 @@ def test_cli_convert_rejects_conflicting_array_precision_flags(tiny_mzml, tmp_pa
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["convert", "{input}", "-o", "{output}", "--batch-size", "0"],
+        ["convert", "{input}", "-o", "{output}", "--no-ms1", "--ms2-only"],
+        ["convert", "{input}", "-o", "{output}", "--start-scan", "2", "--end-scan", "1"],
+        [
+            "mzml-mgf",
+            "{input}",
+            "-o",
+            "{output}",
+            "--parquet-compression-level",
+            "-1",
+        ],
+    ],
+)
+def test_cli_usage_errors_return_two(tiny_mzml, tmp_path, arguments):
+    rendered = [
+        value.format(input=tiny_mzml, output=tmp_path / "invalid-output")
+        for value in arguments
+    ]
+    assert main(rendered) == 2
+
+
+def test_cli_negative_diff_tolerance_returns_two(tiny_mzduck):
+    assert main(["diff", str(tiny_mzduck), str(tiny_mzduck), "--ppm=-1"]) == 2
+
+
 def test_export_mgf_help_mentions_parquet_input(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["export-mgf", "--help"])

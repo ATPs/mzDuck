@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 from lxml import etree
 
+from . import __version__
+from .errors import UsageError
 from .export_mgf import ensure_output_path
 from .reconstruction import promote_structural_scan_fields, reconstruct_text_field
 from .schema import (
@@ -257,7 +259,7 @@ def write_mzml_v3(conn, path, *, mz_precision=None, intensity_precision=None):
                 writer.register("Software", "mzduck")
                 writer.controlled_vocabularies()
                 writer.file_description(file_description_params_v3(spectra))
-                writer.software_list([writer.Software(version=metadata.get("mzduck_version") or "0.2.3", id="mzduck", params=["custom unreleased software tool", "python-psims"])])
+                writer.software_list([writer.Software(version=metadata.get("mzduck_version") or __version__, id="mzduck", params=["custom unreleased software tool", "python-psims"])])
                 writer.instrument_configuration_list([
                     writer.InstrumentConfiguration(
                         id="IC1",
@@ -394,11 +396,22 @@ def first_role(arrays, role):
 def requested_dtype(array, precision, label):
     if precision is None:
         return numpy_dtype(array["dtype"])
-    if int(precision) == 32:
+    value = requested_precision(precision, label)
+    if value == 32:
         return np.float32
-    if int(precision) == 64:
-        return np.float64
-    raise ValueError(f"{label} precision must be 32 or 64, got {precision!r}")
+    return np.float64
+
+
+def requested_precision(precision, label):
+    try:
+        value = int(precision)
+    except (TypeError, ValueError) as exc:
+        raise UsageError(
+            f"{label} precision must be 32 or 64, got {precision!r}"
+        ) from exc
+    if value not in {32, 64}:
+        raise UsageError(f"{label} precision must be 32 or 64, got {precision!r}")
+    return value
 
 
 def numpy_dtype(dtype):
@@ -969,12 +982,10 @@ def dtype_for_precision(precision, label, storage_dtype):
         if storage_dtype == "DOUBLE":
             return np.float64
         raise ValueError(f"Unknown stored {label} dtype: {storage_dtype!r}")
-    value = int(precision)
+    value = requested_precision(precision, label)
     if value == 32:
         return np.float32
-    if value == 64:
-        return np.float64
-    raise ValueError(f"{label} precision must be 32 or 64, got {precision!r}")
+    return np.float64
 
 
 def metadata_bool(value, default):

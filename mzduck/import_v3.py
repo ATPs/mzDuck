@@ -19,6 +19,7 @@ from lxml import etree
 from pyteomics.auxiliary import utils as pyteomics_utils
 
 from . import __version__
+from .errors import UsageError
 from .metadata import (
     extract_header_metadata,
     open_mzml_binary,
@@ -169,9 +170,9 @@ def normalize_array_precision(value, label):
     try:
         precision = int(value)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"{label} precision must be 32 or 64, got {value!r}") from exc
+        raise UsageError(f"{label} precision must be 32 or 64, got {value!r}") from exc
     if precision not in FLOAT_DTYPE_CODES:
-        raise ValueError(f"{label} precision must be 32 or 64, got {value!r}")
+        raise UsageError(f"{label} precision must be 32 or 64, got {value!r}")
     return precision
 
 
@@ -242,7 +243,7 @@ def typed_param_value(value, xsd_type=None):
 class IssueCollector:
     def __init__(self, mode):
         if mode not in {"warn", "strict", "repair"}:
-            raise ValueError("issue_mode must be one of {'warn', 'strict', 'repair'}")
+            raise UsageError("issue_mode must be one of {'warn', 'strict', 'repair'}")
         self.mode = mode
         self.rows = []
 
@@ -421,7 +422,7 @@ def convert_mzml_to_mzduck_v3(
     output = Path(output_path)
     validate_paths(source, output, overwrite)
     if batch_size < 1:
-        raise ValueError("batch_size must be >= 1")
+        raise UsageError("batch_size must be >= 1")
     options = resolve_options(
         ms2_mgf_only=ms2_mgf_only, no_ms1=no_ms1, ms2_only=ms2_only,
         ms1_only=ms1_only, start_scan=start_scan, end_scan=end_scan,
@@ -481,7 +482,12 @@ def convert_mzml_to_mzduck_v3(
         writers["import_issues"].flush()
         for writer in writers.values():
             writer.flush()
-        create_requested_indexes(conn, indexes, compact=ms2_mgf_only)
+        create_requested_indexes(
+            conn,
+            indexes,
+            compact=ms2_mgf_only,
+            spectrum_ids=state.spectrum_ids,
+        )
         finalize_metadata(conn, state, issues, metadata, profile="mgf-compact" if ms2_mgf_only else "full")
         conn.execute("CHECKPOINT")
         set_metadata(
@@ -546,7 +552,7 @@ def validate_paths(source, output, overwrite):
     if not source.is_file():
         raise FileNotFoundError(f"Input mzML does not exist: {source}")
     if not (str(source).lower().endswith(".mzml") or str(source).lower().endswith(".mzml.gz")):
-        raise ValueError(f"Unsupported input format: {source}")
+        raise UsageError(f"Unsupported input format: {source}")
     if not output.parent.exists():
         raise FileNotFoundError(f"Output directory does not exist: {output.parent}")
     if output.exists() and not overwrite:
@@ -556,17 +562,17 @@ def validate_paths(source, output, overwrite):
 def resolve_options(**values):
     primary = [values["ms2_mgf_only"], values["ms2_only"], values["ms1_only"], values["chromatograms_only"]]
     if sum(bool(value) for value in primary) > 1:
-        raise ValueError("only one primary import mode may be selected")
+        raise UsageError("only one primary import mode may be selected")
     if (values["no_ms1"] or values["no_chromatograms"]) and any(primary):
-        raise ValueError("--no-ms1/--no-chromatograms are only valid in default mode")
+        raise UsageError("--no-ms1/--no-chromatograms are only valid in default mode")
     if values["chromatograms_only"] and any(values[name] is not None for name in ("start_scan", "end_scan", "start_index", "end_index")):
-        raise ValueError("spectrum range filters are invalid with chromatograms-only")
+        raise UsageError("spectrum range filters are invalid with chromatograms-only")
     for low, high, label in (
         (values["start_scan"], values["end_scan"], "scan"),
         (values["start_index"], values["end_index"], "index"),
     ):
         if low is not None and high is not None and low > high:
-            raise ValueError(f"start-{label} must be <= end-{label}")
+            raise UsageError(f"start-{label} must be <= end-{label}")
     return values
 
 
@@ -1186,19 +1192,23 @@ def finalize_filter_string_reconstruction(conn, metadata):
 def apply_duckdb_compression(conn, compression, level):
     compression = str(compression).lower()
     if compression not in {"auto", "zstd", "uncompressed"}:
-        raise ValueError("duckdb_compression must be auto, zstd, or uncompressed")
+        raise UsageError("duckdb_compression must be auto, zstd, or uncompressed")
     if level is not None and compression != "zstd":
-        raise ValueError("duckdb_compression_level is only valid with zstd")
+        raise UsageError("duckdb_compression_level is only valid with zstd")
     conn.execute(f"SET force_compression = '{compression}'")
     if level is not None:
-        conn.execute(f"SET zstd_compression_level = {int(level)}")
+        try:
+            level = int(level)
+        except (TypeError, ValueError) as exc:
+            raise UsageError("duckdb_compression_level must be an integer") from exc
+        conn.execute(f"SET zstd_compression_level = {level}")
 
 
-def create_requested_indexes(conn, indexes, *, compact):
+def create_requested_indexes(conn, indexes, *, compact, spectrum_ids=()):
     requested = set(indexes or ())
     unknown = requested - {"spectrum", "scan", "id"}
     if unknown:
-        raise ValueError(f"unknown index target(s): {', '.join(sorted(unknown))}")
+        raise UsageError(f"unknown index target(s): {', '.join(sorted(unknown))}")
     table = "mgf" if compact else "spectra"
     if "spectrum" in requested:
         conn.execute(f"CREATE INDEX idx_{table}_spectrum_index ON {table}(spectrum_index)")
@@ -1206,9 +1216,20 @@ def create_requested_indexes(conn, indexes, *, compact):
         conn.execute(f"CREATE INDEX idx_{table}_scan_number ON {table}(scan_number)")
     if "id" in requested:
         if compact:
-            raise ValueError("id indexes are unavailable in the MGF-compact profile")
-        conn.execute("CREATE TABLE spectrum_id_index AS SELECT spectrum_index, native_id_override AS native_id FROM spectra WHERE native_id_override IS NOT NULL")
+            raise UsageError("id indexes are unavailable in the MGF-compact profile")
+        conn.execute(
+            "CREATE TABLE spectrum_id_index ("
+            "spectrum_index UBIGINT NOT NULL, native_id VARCHAR NOT NULL)"
+        )
+        rows = [
+            (int(spectrum_index), str(native_id))
+            for spectrum_index, native_id, _ in spectrum_ids
+            if native_id is not None
+        ]
+        if rows:
+            conn.executemany("INSERT INTO spectrum_id_index VALUES (?, ?)", rows)
         conn.execute("CREATE INDEX idx_spectrum_id ON spectrum_id_index(native_id)")
+        set_metadata(conn, "id_index_complete", "true")
 
 
 def finalize_metadata(conn, state, issues, metadata, profile):

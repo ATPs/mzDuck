@@ -6,7 +6,6 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-import duckdb
 import numpy as np
 
 from .container import open_container
@@ -22,6 +21,7 @@ from .reconstruction import (
 from .schema import (
     msn_levels_present,
     msn_table_name,
+    quote_identifier,
     schema_version,
     table_exists,
     validate_required_schema,
@@ -220,7 +220,22 @@ class MzDuckFile:
 
     def get_spectrum_by_id(self, native_id) -> dict:
         """Get one spectrum by an exact, uniquely matching native ID."""
-        matches = [record for record in self.iter_spectra() if record.get("id") == str(native_id)]
+        native_id = str(native_id)
+        if schema_version(self.conn) in {"3", "4"} and table_exists(
+            self.conn, "spectrum_id_index"
+        ):
+            indices = self.conn.execute(
+                "SELECT spectrum_index FROM spectrum_id_index "
+                "WHERE native_id=? ORDER BY spectrum_index",
+                [native_id],
+            ).fetchall()
+            if len(indices) > 1:
+                raise AmbiguousLookupError(f"Multiple spectra have id={native_id!r}")
+            if indices:
+                return self.get_spectrum_by_index(indices[0][0])
+            if self.metadata().get("id_index_complete") == "true":
+                raise KeyError(f"No spectrum with id={native_id!r}")
+        matches = [record for record in self.iter_spectra() if record.get("id") == native_id]
         if not matches:
             raise KeyError(f"No spectrum with id={native_id!r}")
         if len(matches) > 1:
@@ -1076,7 +1091,17 @@ def inspect_v3(handle):
     for name, relation_type in handle.conn.execute(
         "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema='main' ORDER BY table_name"
     ).fetchall():
-        tables.append({"table": name, "relation_type": relation_type, "row_count": int(handle.conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])})
+        tables.append(
+            {
+                "table": name,
+                "relation_type": relation_type,
+                "row_count": int(
+                    handle.conn.execute(
+                        f"SELECT COUNT(*) FROM {quote_identifier(name)}"
+                    ).fetchone()[0]
+                ),
+            }
+        )
     if handle.path.is_file():
         file_size = handle.path.stat().st_size
     else:
@@ -1106,7 +1131,7 @@ def inspect_v3(handle):
     if handle.manifest is not None:
         parquet_version = (handle.manifest.get("container") or {}).get("parquet_version")
     return {
-        "schema_version": "3", "container_format": handle.container_format,
+        "schema_version": meta.get("schema_version"), "container_format": handle.container_format,
         "source_filename": meta.get("source_filename"), "source_compression": meta.get("source_compression"),
         "profile": meta.get("profile"),
         "spectrum_count": spectrum_count, "total_spectrum_count": spectrum_count,

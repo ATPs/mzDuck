@@ -83,13 +83,20 @@ mzduck diff input.mzML output.mzduck
 mzduck diff left.mzduck right.mzduck --ppm 5 --atol 1e-8 --json
 ```
 
-Validation checks dense identities and ordinals, references, array/parameter unions, rounded-intensity and declared-array-precision invariants, manifest row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype; when inputs declare mzDuck rounding or m/z/intensity precision policies, the untransformed side is normalized with the declared transform before comparing those arrays. Other arrays remain exact. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for arguments, I/O, or unreadable inputs.
+Validation checks dense identities and structural ordinals, one-to-one primary-data ownership, normalized references, array/parameter unions, rounded-intensity and declared-array-precision invariants, complete manifest relation sets and row counts, stored issues, and Parquet checksums. Diff is exact by default, including array dtype; when inputs declare mzDuck rounding or m/z/intensity precision policies, the untransformed side is normalized with the declared transform before comparing those arrays. Other arrays remain exact. Explicit tolerances relax continuous numeric values only. Parameter and array reordering is reported but does not make equal content fail. Exit codes are 0 for valid/equal, 1 for invalid/different content, and 2 for invalid options or other argument, I/O, and unreadable-input failures.
 
 ## Python API
 
 ```python
-from mzduck import MzDuckFile, diff_paths, validate_path
-from mzduck.import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
+from mzduck import (
+    MzDuckFile,
+    convert_mzml_to_mgf_parquet,
+    convert_mzml_to_parquet,
+    diff_paths,
+    to_mgf,
+    to_mzml,
+    validate_path,
+)
 
 convert_mzml_to_parquet(
     "input.mzML",
@@ -112,15 +119,17 @@ with MzDuckFile.open("output.mzduck") as db:
     first = db.get_spectrum_by_index(0)
     same = db.get_spectrum_by_id(first["id"])
     for spectrum in db.iter_spectra():
-        print(spectrum["spectrum_index"], spectrum["scan_number"], spectrum["rt"])
+        print(spectrum["spectrum_index"], spectrum["scan_number"], spectrum["rt_seconds"])
     for chromatogram in db.iter_chromatograms():
         print(chromatogram["id"])
 
 print(validate_path("output.mzduck").as_dict())
 print(diff_paths("input.mzML", "output.mzduck").as_dict())
+to_mgf("output.mgf.parquet", "output.mgf", overwrite=True)
+to_mzml("output.mzduck", "roundtrip.mzML", overwrite=True)
 ```
 
-`spectrum_index` is the stable dense identity. `scan_number` is nullable and may repeat; `get_spectrum(scan_number)` raises `AmbiguousLookupError` for repeated values. Retention and chromatogram time are exposed in seconds, and ion injection time in milliseconds.
+`spectrum_index` is the stable dense identity. `scan_number` is nullable and may repeat; `get_spectrum(scan_number)` raises `AmbiguousLookupError` for repeated values. A requested `id` index materializes every non-null canonical native ID and is used directly by `get_spectrum_by_id`; older partial indexes retain reconstruction fallback behavior. Retention and chromatogram time are exposed in seconds, and ion injection time in milliseconds.
 
 The same API opens DuckDB files, Parquet directories, and Parquet ZIP files. Parquet handles are read-only; full Parquet containers rebuild the derived `mgf` view in memory and support MGF export.
 
@@ -159,6 +168,10 @@ mzduck export-mgf output.mgf.parquet -o output.mgf --overwrite
 
 `mzml-mgf` requires an explicit output path, either positionally or through
 `-o/--out`. Its single-file Parquet schema stores only second-based
-`rt_seconds`; redundant `rt` and `rt_unit` columns are not written.
+`rt_seconds`; redundant `rt` and `rt_unit` columns are not written. New files
+also store dense `spectrum_index` and `mzduck_mgf_schema_version=2`. MGF export
+uses a unique scan number when available, otherwise `spectrum_index`; legacy
+nine-column files use `source_index` as the fallback. MGF export detects
+single-file Parquet from file content, so custom filenames are supported.
 
-Full v3 mzML export preserves mixed representation/polarity, nested scan and precursor structures, chromatograms, typed auxiliary arrays, and raw encoded payload fallbacks. Exported XML is semantically equivalent rather than byte-identical.
+Full v4 mzML export preserves mixed representation/polarity, nested scan and precursor structures, chromatograms, typed auxiliary arrays, and raw encoded payload fallbacks. Exported XML is semantically equivalent rather than byte-identical.

@@ -2,7 +2,7 @@
 
 ## Scope and compatibility
 
-mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.3 writes only `schema_version=4`. Readers accept real schema-v2 and schema-v3 DuckDB files through compatibility adapters; schema v1 is not supported. The bundled `tiny.mzduck` remains a schema-v3 compatibility fixture and `tiny-v2.mzduck` is the historical v2 fixture.
+mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.4 writes only `schema_version=4`. Readers accept real schema-v2 and schema-v3 DuckDB files through compatibility adapters; schema v1 is not supported. The bundled `tiny.mzduck` remains a schema-v3 compatibility fixture and `tiny-v2.mzduck` is the historical v2 fixture. The obsolete schema-v2 writer and its private helpers have been removed; v2 remains fully supported as a read, validation, and export input.
 
 The CLI exposes the installed package version through `mzduck --version`.
 Top-level help documents workflows, profiles, storage defaults, compatibility,
@@ -16,6 +16,7 @@ The full profile preserves centroid and profile spectra, mixed polarity, chromat
 - `spectrum_index` and `chromatogram_index` are dense, zero-based container identities.
 - `source_index` records source order.
 - native IDs remain exact through a run-level exact template or per-entity override.
+- an optional `id` index contains every non-null canonical spectrum ID and records `id_index_complete=true`; older partial index tables fall back to reconstruction when no indexed match exists.
 - `scan_number` is nullable and non-unique. `get_spectrum(scan_number)` raises `AmbiguousLookupError` if more than one spectrum matches.
 - retention and chromatogram time values are stored in seconds.
 - ion injection time is stored in milliseconds.
@@ -73,15 +74,19 @@ All v4 outputs declare schema/profile/writer information and relation row counts
 The same `MzDuckFile` API reads DuckDB files, Parquet directories, and Parquet ZIP files. Parquet-backed handles are read-only. Full Parquet containers reconstruct the derived `mgf` compatibility view in memory, so MGF export does not require a redundant physical Parquet member.
 
 `mzduck mzml-mgf` writes a separate self-describing single-file MGF Parquet
-artifact. Its required output path is explicit. It stores `scan_number`,
-`source_index`, precursor fields, a title source, second-based `rt_seconds`,
-and m/z/intensity arrays; it intentionally omits the redundant `rt` and
-`rt_unit` columns. `mzduck export-mgf` uses `rt_seconds` to write
-`RTINSECONDS`.
+artifact. Its required output path is explicit. MGF schema version 2 adds dense
+`spectrum_index` to `scan_number`, `source_index`, precursor fields, a title
+source, second-based `rt_seconds`, and m/z/intensity arrays, and records
+`mzduck_mgf_schema_version=2` in Parquet metadata. It intentionally omits the
+redundant `rt` and `rt_unit` columns. `mzduck export-mgf` uses a unique non-null
+scan number for title identity, otherwise `spectrum_index`; older nine-column
+files fall back to `source_index`, and already-complete titles are retained.
+`rt_seconds` is written as `RTINSECONDS`. Python and CLI MGF export identify
+single-file Parquet by its boundary magic rather than its filename extension.
 
 ## Public API
 
-Canonical records are nested dictionaries containing arrays, scans, precursors, selected ions, products, parameters, and issues. Legacy flat spectrum aliases remain available for common fields and primary arrays.
+Canonical records are nested dictionaries containing arrays, scans, precursors, selected ions, products, parameters, and issues. Legacy flat spectrum aliases remain available for common fields and primary arrays. Top-level `to_mgf` accepts mzDuck containers and self-describing MGF Parquet, both export helpers expose overwrite control, and the two Parquet conversion functions are exported through `mzduck.__all__`.
 
 Primary lookup and iteration methods are:
 
@@ -90,11 +95,11 @@ Primary lookup and iteration methods are:
 
 ## Validation and semantic diff
 
-`mzduck validate` checks the schema, dense keys and ordinals, references, union payloads, array lengths, parameter unions, declared array precision, manifest row counts, stored unresolved issues, and Parquet checksums. Schema-v2 files are checked through the read adapter.
+`mzduck validate` checks the schema; dense keys and structural ordinals; exactly one primary-data row per spectrum and chromatogram; scan-window, precursor, selected-ion, product, auxiliary-array, parameter, and array-definition references; valid owner kinds; union payloads and array lengths; parameter unions; declared array precision; manifest presence, declared/actual relation sets, and row counts; stored unresolved issues; and Parquet checksums. Dynamic relation names from external manifests are always treated as quoted SQL identifiers during validation and inspection. Normalized graph checks apply to the full profile; manifest relation and row-count checks cover both full and compact profiles. Schema-v2 files are checked through the read adapter.
 
 `mzduck diff` compares mzML, mzML.gz, or mzDuck inputs after adapting them to the canonical v3 model. Default numeric comparison is exact and array dtype must match. When inputs declare rounding or array precision policies, the untransformed side is normalized with the same rounding-then-precision transform for m/z/intensity arrays; incorrect transformed values still fail. Other arrays remain exact. Explicit `--ppm`, `--atol`, and `--rtol` relax only continuous numeric comparisons. Header XML uses canonical XML comparison. Any recorded repair makes the semantic diff fail. Reports are available as text or versioned JSON with bounded details.
 
-Both commands use exit code 0 for valid/equal, 1 for content invalid/different, and 2 for argument, I/O, or unreadable-input failures.
+Both commands use exit code 0 for valid/equal, 1 for content invalid/different, and 2 for invalid options and other argument, I/O, or unreadable-input failures. Public option validation uses an internal `UsageError` subtype so content failures remain distinguishable.
 
 ## Compression and performance policy
 

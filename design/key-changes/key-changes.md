@@ -155,3 +155,21 @@ This is the single rolling key-change log for the repository. Append new dated s
 - added schema v4 so new DuckDB and Parquet outputs store scalar selected-ion and precursor charges as signed `TINYINT`, while schema-v2 and schema-v3 inputs remain readable
 - out-of-range scalar charges now store as `0`, print one stderr warning, retain the spectrum, and record the original/repaired values as a resolved warning issue
 - added regression coverage for DuckDB, physical Parquet directory/ZIP, and self-describing MGF-Parquet normalization paths; updated schema and compatibility documentation
+
+## 2026-08-07 14:08 Asia/Shanghai
+
+- approved the mzDuck 0.2.4 correctness and usability implementation
+- preserve schema-v2/schema-v3 reading and schema-v4 writes while fixing MGF Parquet identity, validation, indexed lookup, CLI status, and public API consistency
+- remove the unreachable schema-v2 writer cluster after confirming it has no package, CLI, test, example, or documented callers
+- implemented MGF Parquet schema version 2 with dense fallback identity, legacy nine-column/title compatibility, and canonical `rt_seconds`
+- expanded validation across normalized ownership, references, structural ordinals, parameter scopes, array definitions, and full/compact manifests
+- made ID indexes complete while preserving old partial-index fallback; added `UsageError` status-2 classification and consistent top-level conversion/export APIs
+- removed the obsolete v2 writer cluster and duplicate legacy CLI help while retaining v2 read, validation, export, and fixture compatibility
+- released package metadata and documentation as 0.2.4; final conda-base verification passed 87 tests with 21 warnings, Ruff and compilation passed, and historical fixtures were unchanged
+
+## 2026-08-07 15:31 Asia/Shanghai
+
+- fixed review findings by quoting external manifest relation names before SQL interpolation in validation and inspection
+- changed Python and CLI MGF export dispatch from filename suffixes to Parquet boundary-magic detection
+- added regressions for SQL-like manifest identifiers, extensionless MGF Parquet, and DuckDB containers with misleading `.parquet` suffixes
+- final conda-base verification passed 89 tests with 21 warnings; Ruff, compilation, and whitespace checks passed
