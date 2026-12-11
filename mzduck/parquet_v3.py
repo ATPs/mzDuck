@@ -56,6 +56,7 @@ def convert_mzml_to_parquet_v3(
             compute_sha256=compute_sha256,
             indexes=(),
             mgf_title_source=output.stem,
+            _temporary_output=True,
             **import_options,
         )
         staging_dir.mkdir()
@@ -118,7 +119,9 @@ def export_database_to_parquet(
             sql_path = str(member).replace("'", "''")
             if name == "run_metadata":
                 query = "SELECT key, CASE WHEN key='container_format' THEN ? ELSE value END AS value FROM run_metadata WHERE key <> 'mzduck_manifest'"
-                view = conn.execute(query, [container_kind]).to_arrow_table()
+                result = conn.execute(query, [container_kind])
+                fetch_table = getattr(result, "to_arrow_table", None) or result.fetch_arrow_table
+                view = fetch_table()
                 conn.register("_mzduck_parquet_metadata", view)
                 try:
                     copy_query(

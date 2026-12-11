@@ -2,6 +2,13 @@
 
 This is the single rolling key-change log for the repository. Append new dated sections to this file instead of creating a new file in this directory.
 
+## 2026-11-24 20:15 Asia/Shanghai
+
+- binary arrays declared with `defaultArrayLength=0` (or a per-array `arrayLength=0` override), a present empty `<binary>`, and `encodedLength=0` are retained as correctly typed empty arrays without an invalid zlib inflate
+- MGF compact keeps empty floating m/z/intensity arrays without decoder or dtype errors
+- empty or corrupt payloads declared nonempty remain unresolved decoder errors
+- added regression cases for accepted zero-length arrays and rejected malformed payloads
+
 ## 2026-04-17 19:15 Asia/Shanghai
 
 - `mgf` is physical again and stores the MS2 payload.
@@ -173,3 +180,47 @@ This is the single rolling key-change log for the repository. Append new dated s
 - changed Python and CLI MGF export dispatch from filename suffixes to Parquet boundary-magic detection
 - added regressions for SQL-like manifest identifiers, extensionless MGF Parquet, and DuckDB containers with misleading `.parquet` suffixes
 - final conda-base verification passed 89 tests with 21 warnings; Ruff, compilation, and whitespace checks passed
+
+## 2026-12-11 15:08 Asia/Shanghai
+
+- planned a schema-v4-compatible speed and file-size optimization effort keeping plain `FLOAT[]` arrays directly queryable and Parquet default compression level `6` unchanged (`design/develop-notes/20261211-1508-speed-and-size-optimization-plan.md`)
+- recorded baseline benchmarks on PRIDE `PXD010154/1555082.mzML.gz` (`102.2 MB` gzip, `51,669` spectra): full `.mzduck` convert `134.23 s` (`91.94 s` in $O(N^2)$ `resolve_precursor_references`, `40.14 s` in `parse_mzml_entities`) at `100.68 MB`; `mzml-mgf` `27.52 s` at `22.95 MB`; `export-mgf` `6.46 s`; `100` whole-spectrum reads `2.85 s` (DuckDB) / `17.61 s` (Parquet)
+- outlined Phase 1 Python/SQL fixes (bulk precursor ref resolution, cached `schema_spec()`, columnar Arrow batching, direct Parquet/`mzml-mgf` streaming, batched `MzDuckFile`/`export-mgf`/`export-mzml`), Phase 2 DuckDB compaction/block-size and mixed MS1+MS2 `filter_string` reconstruction, and Phase 3 RHEL-8-compatible static/pure-Rust `mzduck._native` acceleration
+
+## 2026-12-11 15:40 Asia/Shanghai
+
+- revised the speed/size plan (`design/develop-notes/20261211-1508-speed-and-size-optimization-plan.md`) with a parse profile and size experiments on PRIDE `1555082`
+- new speed findings: `etree.QName` tag lookups (7.7M calls), `direct_params`, and per-call `pynumpress` overhead (~60 µs/call, 3.07 s for one file using MS-Numpress linear+zlib) are the main parse hotspots after the O(N²) precursor-reference resolution
+- size finding: within plain lossless `FLOAT[]` + Zstd-6, peak storage is already at the floor in both DuckDB (ALPRD/ALP beat every alternative) and Parquet (DuckDB BYTE_STREAM_SPLIT writer beats all PyArrow variants); realistic gains are −5 to −6% for large `.mzduck` (no dead blocks, storage version) and −70 to −78% for small files (16 KiB blocks); 16 KiB blocks inflate large files by 9–34%, so block size must be size-adaptive
+- the plan now adds a Phase 0 golden `EXCEPT ALL` equivalence harness and a Phase 3 process-parallel Python parser before the optional Rust accelerator; storage version default (`v1.2.0` vs `latest`) and any lossy/level/type changes are open user decisions
+- host hazards recorded: `import pyarrow` before `duckdb` fails (`CXXABI_1.3.15`, system vs conda libstdc++), and `SET zstd_compression_level` is unsupported in DuckDB 1.5.2
+
+## 2026-12-11 16:24 Asia/Shanghai
+
+- implemented plan Phases 0–2 (no schema change; see `design/develop-notes/20261211-1624-speed-size-phase0-2-implementation.md`):
+  - bulk in-memory precursor-reference resolution;
+  - deferred scalar relations, so the full profile has no post-insert `UPDATE`s;
+  - columnar Arrow writer;
+  - cached schema spec;
+  - cheaper XML tag and param handling;
+  - lazy, bit-exact numba MS-Numpress linear/pic decoders;
+  - pinned DuckDB storage version `v1.2.0`;
+  - 256 MB import checkpoint threshold;
+  - 16 KiB blocks for small outputs when smaller;
+  - no compaction copy for temporary Parquet/MGF databases
+- PRIDE `1555082` single run:
+  - full convert 134.2 s → 31.9 s, 100.4 → 95.7 MB;
+  - `--parquet` ~137 s → 33.7 s, same bytes;
+  - `mzml-mgf` 27.5 s → 21.3 s, byte-identical output
+- under parallel load, full convert was 6.5–7.4× faster on three PRIDE runs, and size fell up to −41% (old files carried up to 345 dead blocks from `UPDATE`s); small.mzML fell 5.26 → 1.19 MB
+- row-level `EXCEPT ALL` equivalence vs the frozen baseline passed on all outputs, and `mzduck validate` reports 0 issues; pytest: 96 passed (3 new tests)
+- new `.mzduck` files need DuckDB ≥ 1.2 to open
+
+## 2026-12-11 16:37 Asia/Shanghai
+
+- fixed singleton Numpress linear decoding, fallback when Numba fails to import, and validation of empty compressed payloads
+- preserved independent relation specs while retaining the schema cache
+- fixed compaction for quoted filenames and refreshed the output's storage codec metadata after copying
+- declared the DuckDB Python 1.2 minimum and verified DuckDB, container Parquet, and MGF Parquet output with 1.2.0
+- bundled the upstream Apache-2.0 notice and license for the adapted Numpress code
+- passed all 102 tests and verified row-level equivalence and zero validation issues for PRIDE `1555082`

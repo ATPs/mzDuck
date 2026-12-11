@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import functools
 import hashlib
 import json
 from importlib.resources import files
@@ -10,14 +12,21 @@ SCHEMA_VERSION = "3"
 MANIFEST_VERSION = 1
 
 
-def schema_spec() -> dict:
+@functools.lru_cache(maxsize=1)
+def _cached_schema_spec() -> dict:
     resource = files("mzduck").joinpath("schemas/v3.json")
     return json.loads(resource.read_text(encoding="utf-8"))
 
 
+def schema_spec() -> dict:
+    """Return a private copy of the v3 contract (callers may mutate it)."""
+    return copy.deepcopy(_cached_schema_spec())
+
+
 def relation_spec(name: str) -> dict:
+    """Return a private copy of the relation contract."""
     try:
-        return schema_spec()["relations"][name]
+        return copy.deepcopy(_cached_schema_spec()["relations"][name])
     except KeyError as exc:
         raise KeyError(f"Unknown mzDuck v3 relation: {name}") from exc
 
@@ -103,11 +112,11 @@ def create_full_mgf_view(conn):
 
 
 def owner_kind(name: str) -> int:
-    return int(schema_spec()["enums"]["owner_kind"][name])
+    return int(_cached_schema_spec()["enums"]["owner_kind"][name])
 
 
 def enum_name(group: str, value: int):
-    for name, code in schema_spec()["enums"][group].items():
+    for name, code in _cached_schema_spec()["enums"][group].items():
         if int(code) == int(value):
             return None if name == "unknown" else name
     return None

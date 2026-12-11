@@ -40,6 +40,15 @@ The full DuckDB profile uses normalized relations:
 
 ## Binary arrays
 
+An empty compressed binary payload is valid only when the effective array
+length is explicitly zero (a per-array `arrayLength` overrides the parent
+spectrum/chromatogram `defaultArrayLength`), the `<binary>` element exists,
+and `encodedLength=0`. mzDuck records a correctly typed empty array without
+invoking the decompressor and still validates time-array units. An empty
+payload for a nonempty or unknown-length array, or a malformed nonempty stream,
+remains an unresolved raw-array decoding error; warn mode preserves its bytes
+and strict mode stops.
+
 Supported physical payloads are `f32`, `f64`, `i32`, `i64`, ASCII bytes, and raw bytes. Array definitions are interned so accessions, names, units, source dtype, and encoding metadata are not repeated per entity.
 
 Finite intensity values are rounded half away from zero by default before
@@ -104,6 +113,10 @@ Both commands use exit code 0 for valid/equal, 1 for content invalid/different, 
 ## Compression and performance policy
 
 DuckDB and Parquet compression controls are separate. DuckDB defaults to `auto`; Parquet defaults to Zstd level 6 and `PARQUET_VERSION 'V2'`. `parquet_v2=False` and `--no-parquet-v2` select V1 for every Parquet member, including single-file MGF Parquet. Manifests and MGF Parquet KV metadata record the selected policy. Requested indexes are explicit (`spectrum`, `scan`, `id`) and unavailable in Parquet containers.
+
+DuckDB outputs pin `storage_compatibility_version='v1.2.0'`, which readers can open with DuckDB 1.2 or newer. The storage version is visible through `duckdb_databases().tags`. mzDuck requires the DuckDB Python package 1.2 or newer. When a staging database is at most 64 MiB, mzDuck tries a copy with 16 KiB blocks and keeps it if it is smaller. The copy records the storage codecs DuckDB actually used, which can change with block size. Large outputs keep the 256 KiB default. Temporary databases used for Parquet and MGF Parquet export skip the compaction copy.
+
+In the full-profile importer, scalar data relations stay in memory as Arrow tables until finalization has decided native-ID templates, precursor references, and filter-string encoding. DuckDB inserts each finalized relation once. Peak-array relations stream in batches with a 256 MB automatic checkpoint threshold. MS-Numpress linear and positive-integer arrays use Numba ports of the reference decoders when Numba can import. The kernels compile lazily and raise a decode error for corrupted input. mzDuck decodes one-value linear arrays directly, including with zlib wrapping. Other arrays use the `pynumpress` decoder when acceleration is unavailable.
 
 The compact profile must not exceed the same-content v2 container. For storage optimizations, output size is the primary acceptance criterion; read/export timings are reported for context but are not a release gate. Benchmarks must report the exact corpus, profile, precision, warm-up, repeated measurements, output sizes, and environment. Full v3 stores substantially more content than v2, so full-profile size is not compared as though the payload were identical.
 

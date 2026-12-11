@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import uuid
+import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,10 +16,11 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from lxml import etree
 from pyteomics.auxiliary import utils as pyteomics_utils
 
-from . import __version__
+from . import __version__, numpress
 from .errors import UsageError
 from .metadata import (
     extract_header_metadata,
@@ -28,12 +30,12 @@ from .metadata import (
     source_compression_for_path,
 )
 from .reconstruction import infer_scan_template
+from .schema import quote_identifier
 from .schema_v4 import (
     SCHEMA_VERSION,
     create_full_mgf_view,
     create_relations,
     owner_kind,
-    relation_columns,
     relation_schema_sha256,
     relation_spec,
 )
@@ -106,8 +108,25 @@ class ConversionResult:
     repairs: int
 
 
+_LOCAL_NAMES: dict[str, str] = {}
+
+
 def local_name(element) -> str:
-    return etree.QName(element).localname
+    """Return an element's local tag name without building an lxml QName."""
+    tag = element.tag
+    try:
+        return _LOCAL_NAMES[tag]
+    except KeyError:
+        pass
+    except TypeError:
+        # Comments and processing instructions expose a factory function as tag.
+        return ""
+    if not isinstance(tag, str):
+        return ""
+    name = tag.rpartition("}")[2]
+    if len(_LOCAL_NAMES) < 4096:
+        _LOCAL_NAMES[tag] = name
+    return name
 
 
 def children(element, name):
@@ -182,25 +201,29 @@ def precision_name(precision):
     return f"float{normalize_array_precision(precision, 'array')}"
 
 
+_PARAM_KINDS = {"cvParam": "cv", "userParam": "user"}
+
+
 def direct_params(element):
     if element is None:
         return []
     result = []
     for item in element:
-        name = local_name(item)
-        if name not in {"cvParam", "userParam"}:
+        kind = _PARAM_KINDS.get(local_name(item))
+        if kind is None:
             continue
+        get = item.get
         result.append(
             {
-                "param_kind": "cv" if name == "cvParam" else "user",
-                "accession": item.get("accession"),
-                "name": item.get("name") or "",
-                "cv_ref": item.get("cvRef"),
-                "value": item.get("value"),
-                "value_xsd_type": item.get("type"),
-                "unit_accession": item.get("unitAccession"),
-                "unit_name": item.get("unitName"),
-                "unit_cv_ref": item.get("unitCvRef"),
+                "param_kind": kind,
+                "accession": get("accession"),
+                "name": get("name") or "",
+                "cv_ref": get("cvRef"),
+                "value": get("value"),
+                "value_xsd_type": get("type"),
+                "unit_accession": get("unitAccession"),
+                "unit_name": get("unitName"),
+                "unit_cv_ref": get("unitCvRef"),
             }
         )
     return result
@@ -218,6 +241,10 @@ def param_numeric(param):
     return as_float(param.get("value")) if param else None
 
 
+_INT_TEXT = re.compile(r"[+-]?\d+")
+_FLOAT_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
 def typed_param_value(value, xsd_type=None):
     if value in {None, ""}:
         return "null", None
@@ -225,14 +252,12 @@ def typed_param_value(value, xsd_type=None):
     xtype = (xsd_type or "").lower()
     if xtype.endswith("boolean") or text.lower() in {"true", "false"}:
         return "bool", text.lower() == "true"
-    if any(token in xtype for token in ("int", "long", "short", "byte")) or re.fullmatch(r"[+-]?\d+", text):
+    if any(token in xtype for token in ("int", "long", "short", "byte")) or _INT_TEXT.fullmatch(text):
         try:
             return "int", int(text)
         except ValueError:
             pass
-    if any(token in xtype for token in ("float", "double", "decimal")) or re.fullmatch(
-        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text
-    ):
+    if any(token in xtype for token in ("float", "double", "decimal")) or _FLOAT_TEXT.fullmatch(text):
         try:
             return "float", float(text)
         except ValueError:
@@ -300,41 +325,53 @@ def json_value(value):
 
 
 class ParamCollector:
-    def __init__(self):
-        self.rows = []
+    """Assign parameter ordinals and stream rows to the entity_params writer.
+
+    Without a sink (the MGF-compact profile has no entity_params relation) the
+    rows are discarded, exactly as before, but without holding them in RAM.
+    """
+
+    def __init__(self, sink=None):
+        self.sink = sink
         self.counts = defaultdict(int)
 
     def add_many(self, context, entity_index, scope, params, *, parent=None, owner=None, skip=()):
-        skip = set(skip)
+        if not params:
+            return
+        sink = self.sink
+        counts = self.counts
+        key = (context, entity_index, scope, parent, owner)
         for param in params:
-            if param.get("accession") in skip:
+            if skip and param["accession"] in skip:
                 continue
-            key = (context, entity_index, scope, parent, owner)
-            ordinal = self.counts[key]
-            self.counts[key] += 1
-            value_type, value = typed_param_value(param.get("value"), param.get("value_xsd_type"))
-            row = {
-                "context": context,
-                "entity_index": entity_index,
-                "scope": scope,
-                "parent_ordinal": parent,
-                "owner_ordinal": owner,
-                "param_ordinal": ordinal,
-                "param_kind": param["param_kind"],
-                "accession": param.get("accession"),
-                "name": param.get("name") or "",
-                "cv_ref": param.get("cv_ref"),
-                "value_type": value_type,
-                "value_bool": value if value_type == "bool" else None,
-                "value_int": value if value_type == "int" else None,
-                "value_float": value if value_type == "float" else None,
-                "value_string": value if value_type == "string" else None,
-                "value_xsd_type": param.get("value_xsd_type"),
-                "unit_accession": param.get("unit_accession"),
-                "unit_name": param.get("unit_name"),
-                "unit_cv_ref": param.get("unit_cv_ref"),
-            }
-            self.rows.append(row)
+            ordinal = counts[key]
+            counts[key] = ordinal + 1
+            if sink is None:
+                continue
+            value_type, value = typed_param_value(param["value"], param["value_xsd_type"])
+            sink.append_values(
+                (
+                    context,
+                    entity_index,
+                    scope,
+                    parent,
+                    owner,
+                    ordinal,
+                    param["param_kind"],
+                    param["accession"],
+                    param["name"] or "",
+                    param["cv_ref"],
+                    value_type,
+                    value if value_type == "bool" else None,
+                    value if value_type == "int" else None,
+                    value if value_type == "float" else None,
+                    value if value_type == "string" else None,
+                    param["value_xsd_type"],
+                    param["unit_accession"],
+                    param["unit_name"],
+                    param["unit_cv_ref"],
+                )
+            )
 
 
 ARROW_TYPES = {
@@ -345,35 +382,141 @@ ARROW_TYPES = {
     "DOUBLE[]": pa.list_(pa.float64()), "INTEGER[]": pa.list_(pa.int32()),
     "BIGINT[]": pa.list_(pa.int64()),
 }
+_LIST_NUMPY_DTYPES = {
+    "FLOAT[]": np.dtype("<f4"), "DOUBLE[]": np.dtype("<f8"),
+    "INTEGER[]": np.dtype("<i4"), "BIGINT[]": np.dtype("<i8"),
+}
+_INT32_MAX = 2**31 - 1
+
+
+def _list_array(values, field, numpy_dtype):
+    """Build a list array from NumPy chunks without per-element Python work."""
+    lengths = np.zeros(len(values), dtype=np.int64)
+    valid = np.ones(len(values), dtype=bool)
+    chunks = []
+    for position, value in enumerate(values):
+        if value is None:
+            valid[position] = False
+            continue
+        chunk = value if isinstance(value, np.ndarray) and value.dtype == numpy_dtype else np.asarray(value, dtype=numpy_dtype)
+        if chunk.ndim != 1:
+            return pa.array(values, type=field.type)
+        chunks.append(chunk)
+        lengths[position] = chunk.shape[0]
+    offsets = np.zeros(len(values) + 1, dtype=np.int64)
+    np.cumsum(lengths, out=offsets[1:])
+    if offsets[-1] > _INT32_MAX:
+        return pa.array(values, type=field.type)
+    flat = np.concatenate(chunks) if chunks else np.empty(0, dtype=numpy_dtype)
+    mask = None if valid.all() else pa.array(~valid)
+    return pa.ListArray.from_arrays(
+        pa.array(offsets.astype(np.int32)), pa.array(flat, type=field.type.value_type), type=field.type, mask=mask
+    )
+
+
+# Scalar relations are kept in memory and inserted once at the end of import:
+# finalization rewrites some of their columns, and a single bulk insert packs
+# them into fewer DuckDB blocks than many incremental batch appends do. The
+# large array relations stream to DuckDB batch by batch.
+STREAMED_RELATIONS = frozenset({"spectrum_data", "chromatogram_data", "auxiliary_arrays"})
 
 
 class RelationWriter:
-    def __init__(self, conn, name, batch_size=5000):
+    """Columnar Arrow batch writer for one physical relation.
+
+    With ``defer=True`` batches are kept in memory as Arrow tables and written
+    by :meth:`commit`; finalization can then rewrite columns before the first
+    insert, which avoids post-insert ``UPDATE`` statements and the dead DuckDB
+    blocks they leave behind.
+    """
+
+    def __init__(self, conn, name, batch_size=5000, *, defer=False):
         self.conn = conn
         self.name = name
-        self.columns = relation_columns(name)
+        spec = relation_spec(name)["columns"]
+        self.columns = [column for column, _, _ in spec]
         self.batch_size = batch_size
-        self.rows = []
         self.schema = pa.schema(
-            [pa.field(column, ARROW_TYPES[sql_type], nullable=nullable) for column, sql_type, nullable in relation_spec(name)["columns"]]
+            [pa.field(column, ARROW_TYPES[sql_type], nullable=nullable) for column, sql_type, nullable in spec]
         )
+        self._list_dtypes = [_LIST_NUMPY_DTYPES.get(sql_type) for _, sql_type, _ in spec]
+        self._buffers = [[] for _ in self.columns]
+        self._pending = 0
+        self.total_rows = 0
+        self.deferred = [] if defer else None
 
     def append(self, row):
-        self.rows.append({column: row.get(column) for column in self.columns})
-        if len(self.rows) >= self.batch_size:
+        get = row.get
+        for column, buffer in zip(self.columns, self._buffers):
+            buffer.append(get(column))
+        self._appended()
+
+    def append_values(self, values):
+        """Append one row given as a tuple in relation column order."""
+        for value, buffer in zip(values, self._buffers, strict=True):
+            buffer.append(value)
+        self._appended()
+
+    def _appended(self):
+        self._pending += 1
+        self.total_rows += 1
+        if self._pending >= self.batch_size:
             self.flush()
 
+    def _build_table(self):
+        arrays = []
+        for field, numpy_dtype, buffer in zip(self.schema, self._list_dtypes, self._buffers):
+            if numpy_dtype is not None:
+                arrays.append(_list_array(buffer, field, numpy_dtype))
+            else:
+                arrays.append(pa.array(buffer, type=field.type))
+        return pa.Table.from_arrays(arrays, schema=self.schema)
+
     def flush(self):
-        if not self.rows:
+        if not self._pending:
             return
-        table = pa.Table.from_pylist(self.rows, schema=self.schema)
+        table = self._build_table()
+        self._buffers = [[] for _ in self.columns]
+        self._pending = 0
+        if self.deferred is not None:
+            self.deferred.append(table)
+        else:
+            self._insert(table)
+
+    def _insert(self, table):
         view = f"_mzduck_v3_{self.name}_batch"
         self.conn.register(view, table)
         try:
             self.conn.execute(f'INSERT INTO "{self.name}" SELECT * FROM "{view}"')
         finally:
             self.conn.unregister(view)
-        self.rows.clear()
+
+    def deferred_table(self):
+        """Return all deferred rows as one Arrow table (flushes pending rows)."""
+        self.flush()
+        if self.deferred is None:
+            raise RuntimeError(f"relation {self.name} is not deferred")
+        table = pa.concat_tables(self.deferred) if self.deferred else self.schema.empty_table()
+        self.deferred = [table]
+        return table
+
+    def replace_column(self, column, values):
+        """Replace one column of the deferred table before it is committed."""
+        table = self.deferred_table()
+        position = self.columns.index(column)
+        field = self.schema.field(position)
+        array = values if isinstance(values, (pa.Array, pa.ChunkedArray)) else pa.array(values, type=field.type)
+        self.deferred = [table.set_column(position, field, array)]
+
+    def commit(self):
+        """Insert deferred rows once; later appends write through directly."""
+        if self.deferred is None:
+            self.flush()
+            return
+        table = self.deferred_table()
+        self.deferred = None
+        if table.num_rows:
+            self._insert(table)
 
 
 class ArrayDefinitions:
@@ -382,9 +525,10 @@ class ArrayDefinitions:
         self.ids = {}
 
     def intern(self, definition):
-        key = json.dumps(definition, sort_keys=True, separators=(",", ":"))
-        if key in self.ids:
-            return self.ids[key]
+        key = tuple(sorted(definition.items()))
+        definition_id = self.ids.get(key)
+        if definition_id is not None:
+            return definition_id
         definition_id = len(self.ids)
         self.ids[key] = definition_id
         self.writer.append({"definition_id": definition_id, **definition})
@@ -417,7 +561,14 @@ def convert_mzml_to_mzduck_v3(
     intensity_precision=32,
     _preserve_array_precision=False,
     mgf_title_source=None,
+    _temporary_output=False,
 ) -> ConversionResult:
+    """Convert one mzML run to a schema-v4 DuckDB container.
+
+    ``_temporary_output`` is for internal callers (Parquet and MGF-Parquet
+    export) that read the database once and delete it; it skips the final
+    storage-compaction copy.
+    """
     source = Path(mzml_path)
     output = Path(output_path)
     validate_paths(source, output, overwrite)
@@ -435,16 +586,26 @@ def convert_mzml_to_mzduck_v3(
     staging = output.with_name(f".{output.name}.v3-staging.{uuid.uuid4().hex}.duckdb")
     compact = output.with_name(f".{output.name}.v3-compact.{uuid.uuid4().hex}.duckdb")
     issues = IssueCollector(issue_mode)
-    conn = duckdb.connect(str(staging))
+    conn = duckdb.connect(str(staging), config=duckdb_storage_config())
     try:
         apply_duckdb_compression(conn, duckdb_compression, duckdb_compression_level)
+        conn.execute(f"SET checkpoint_threshold = '{IMPORT_CHECKPOINT_THRESHOLD}'")
         if ms2_mgf_only:
             relation_names = ["run_metadata", "mgf", "import_issues"]
         else:
             relation_names = [name for name in relation_spec_names() if name != "mgf"]
         create_relations(conn, relation_names)
-        writers = {name: RelationWriter(conn, name, batch_size=batch_size) for name in relation_names if name != "run_metadata"}
-        params = ParamCollector()
+        # Relations that finalization rewrites stay in memory until their final
+        # values are known, so the full profile never issues post-insert UPDATEs.
+        writers = {
+            name: RelationWriter(
+                conn, name, batch_size=batch_size,
+                defer=not ms2_mgf_only and name not in STREAMED_RELATIONS,
+            )
+            for name in relation_names
+            if name != "run_metadata"
+        }
+        params = ParamCollector(writers.get("entity_params"))
         definitions = ArrayDefinitions(writers["array_definitions"]) if "array_definitions" in writers else None
         metadata = build_initial_metadata(
             source,
@@ -464,9 +625,6 @@ def convert_mzml_to_mzduck_v3(
         if state.included_spectra == 0 and state.included_chromatograms == 0:
             raise ValueError("No spectra or chromatograms matched the requested import options")
 
-        if "entity_params" in writers:
-            for row in params.rows:
-                writers["entity_params"].append(row)
         for writer in writers.values():
             if writer.name != "import_issues":
                 writer.flush()
@@ -474,14 +632,20 @@ def convert_mzml_to_mzduck_v3(
         if not ms2_mgf_only:
             finalize_text_reconstruction(conn, state, metadata)
             resolve_precursor_references(conn, state)
-            finalize_filter_string_reconstruction(conn, metadata)
+            # The filter-string rule reads spectra, precursors, scan windows and
+            # activation params from DuckDB; only scans stay deferred because
+            # the rule may still clear their filter_string_override column.
+            for name, writer in writers.items():
+                if name not in {"scans", "import_issues"}:
+                    writer.commit()
+            finalize_filter_string_reconstruction(conn, metadata, writers["scans"])
+            writers["scans"].commit()
             if state.included_spectra:
                 create_full_mgf_view(conn)
         for row in issues.rows:
             writers["import_issues"].append(row)
-        writers["import_issues"].flush()
         for writer in writers.values():
-            writer.flush()
+            writer.commit()
         create_requested_indexes(
             conn,
             indexes,
@@ -489,21 +653,14 @@ def convert_mzml_to_mzduck_v3(
             spectrum_ids=state.spectrum_ids,
         )
         finalize_metadata(conn, state, issues, metadata, profile="mgf-compact" if ms2_mgf_only else "full")
-        conn.execute("CHECKPOINT")
-        set_metadata(
-            conn,
-            "duckdb_storage_codecs",
-            json.dumps(storage_codecs(conn), sort_keys=True, separators=(",", ":")),
-        )
-        conn.execute("CHECKPOINT")
+        record_storage_codecs(conn)
         conn.close()
         conn = None
-        if ms2_mgf_only:
-            copy_database_fresh(staging, compact, duckdb_compression, duckdb_compression_level)
-            os.replace(compact, output)
-            staging.unlink(missing_ok=True)
-        else:
-            os.replace(staging, output)
+        finish_database_output(
+            staging, compact, output, duckdb_compression, duckdb_compression_level,
+            always_copy=ms2_mgf_only and not _temporary_output,
+            try_small_blocks=not _temporary_output,
+        )
         return ConversionResult(output, issues.unresolved_errors, issues.warnings, issues.repairs)
     except Exception:
         if conn is not None:
@@ -516,17 +673,72 @@ def convert_mzml_to_mzduck_v3(
         raise
 
 
-def copy_database_fresh(source, destination, compression, compression_level):
-    conn = duckdb.connect(str(destination))
+# Pin the on-disk format explicitly instead of following the DuckDB default:
+# DuckDB 2.x defaults new files to the newest format, which 1.x cannot read.
+# v1.2.0 storage is readable by DuckDB >= 1.2 and allows non-default block sizes.
+DUCKDB_STORAGE_VERSION = "v1.2.0"
+# Small outputs are dominated by per-column 256 KiB blocks; 16 KiB blocks shrink
+# them by ~70%, but inflate large files, so they are only tried below this size
+# and kept only when the result is actually smaller.
+SMALL_BLOCK_SIZE = 16384
+SMALL_BLOCK_TRIAL_MAX_BYTES = 64 * 1024 * 1024
+# Fewer automatic checkpoints during import pack streamed arrays more tightly.
+IMPORT_CHECKPOINT_THRESHOLD = "256MB"
+
+
+def duckdb_storage_config(block_size=None):
+    config = {"storage_compatibility_version": DUCKDB_STORAGE_VERSION}
+    if block_size is not None:
+        config["default_block_size"] = str(int(block_size))
+    return config
+
+
+def finish_database_output(staging, candidate, output, compression, compression_level, *, always_copy, try_small_blocks):
+    """Move the staging database to ``output``, compacting it when worthwhile.
+
+    ``always_copy`` rewrites the database with ``COPY FROM DATABASE`` (the
+    MGF-compact profile). ``try_small_blocks`` additionally rewrites small
+    outputs with 16 KiB blocks and keeps whichever file is smaller.
+    """
+    staging_size = staging.stat().st_size
+    if try_small_blocks and staging_size <= SMALL_BLOCK_TRIAL_MAX_BYTES:
+        copy_database_fresh(staging, candidate, compression, compression_level, block_size=SMALL_BLOCK_SIZE)
+        if candidate.stat().st_size < staging_size:
+            os.replace(candidate, output)
+            staging.unlink(missing_ok=True)
+            return
+        candidate.unlink(missing_ok=True)
+    if always_copy:
+        copy_database_fresh(staging, candidate, compression, compression_level)
+        os.replace(candidate, output)
+        staging.unlink(missing_ok=True)
+        return
+    os.replace(staging, output)
+
+
+def copy_database_fresh(source, destination, compression, compression_level, *, block_size=None):
+    conn = duckdb.connect(str(destination), config=duckdb_storage_config(block_size))
     try:
         apply_duckdb_compression(conn, compression, compression_level)
         escaped = str(source).replace("'", "''")
         conn.execute(f"ATTACH '{escaped}' AS source_db (READ_ONLY)")
         destination_name = conn.execute("PRAGMA database_list").fetchone()[1]
-        conn.execute(f'COPY FROM DATABASE source_db TO "{destination_name}"')
-        conn.execute("CHECKPOINT")
+        conn.execute(f"COPY FROM DATABASE source_db TO {quote_identifier(destination_name)}")
+        conn.execute("DETACH source_db")
+        record_storage_codecs(conn)
     finally:
         conn.close()
+
+
+def record_storage_codecs(conn):
+    conn.execute("CHECKPOINT")
+    actual = json.dumps(storage_codecs(conn), sort_keys=True, separators=(",", ":"))
+    previous = conn.execute(
+        "SELECT value FROM run_metadata WHERE key='duckdb_storage_codecs'"
+    ).fetchone()[0]
+    if actual != previous:
+        set_metadata(conn, "duckdb_storage_codecs", actual)
+        conn.execute("CHECKPOINT")
 
 
 def storage_codecs(conn):
@@ -544,8 +756,8 @@ def storage_codecs(conn):
 
 
 def relation_spec_names():
-    from .schema_v3 import schema_spec
-    return list(schema_spec()["relations"])
+    from .schema_v3 import _cached_schema_spec
+    return list(_cached_schema_spec()["relations"])
 
 
 def validate_paths(source, output, overwrite):
@@ -688,9 +900,11 @@ def parse_spectrum(element, source_index, state):
     polarity = 1 if param_by_accession(top_params, "MS:1000130") else -1 if param_by_accession(top_params, "MS:1000129") else 0
     scan_list = child(element, "scanList")
     scan_elements = children(scan_list, "scan")
-    rt_seconds = parse_first_scan_time(scan_elements, state, spectrum_index, source_index)
+    first_scan_params = direct_params(scan_elements[0]) if scan_elements else None
+    rt_seconds = parse_first_scan_time(scan_elements, state, spectrum_index, source_index, first_scan_params)
     arrays = parse_binary_arrays(
-        child(element, "binaryDataArrayList"), "spectrum", spectrum_index, source_index, state
+        child(element, "binaryDataArrayList"), "spectrum", spectrum_index, source_index,
+        state, declared_array_length=as_int(element.get("defaultArrayLength")),
     )
     primary = choose_primary_arrays(arrays, {"mz", "intensity"})
     if state.compact:
@@ -715,17 +929,18 @@ def parse_spectrum(element, source_index, state):
     state.params.add_many("spectrum", spectrum_index, "spectrum", top_params, skip=PROMOTED_SPECTRUM_PARAMS)
     append_primary_data("spectrum", spectrum_index, primary, state)
     append_auxiliary_arrays(SPECTRUM, spectrum_index, arrays, primary, state)
-    parse_scans(scan_list, scan_elements, spectrum_index, source_index, state)
+    parse_scans(scan_list, scan_elements, spectrum_index, source_index, state, first_scan_params)
     parse_precursors(element, SPECTRUM, spectrum_index, source_index, state)
     state.counts[f"ms{ms_level}"] += 1
     state.peak_counts[f"ms{ms_level}"] += array_length(primary.get("mz"))
 
 
-def parse_first_scan_time(scan_elements, state, entity_index, source_index):
+def parse_first_scan_time(scan_elements, state, entity_index, source_index, params=None):
     if not scan_elements:
         state.issues.add("error", "missing_scan", "spectrum has no scan", context="spectrum", entity_index=entity_index, source_index=source_index, path="scanList")
         return None
-    params = direct_params(scan_elements[0])
+    if params is None:
+        params = direct_params(scan_elements[0])
     start = param_by_accession(params, "MS:1000016") or param_by_name(params, "scan start time")
     return normalized_scalar_time(start, TIME_UNITS, state, "scan_start_time_unit", "spectrum", entity_index, source_index)
 
@@ -743,11 +958,11 @@ def normalized_scalar_time(param, conversions, state, code, context, entity_inde
     return value * factor
 
 
-def parse_scans(scan_list, scan_elements, spectrum_index, source_index, state):
+def parse_scans(scan_list, scan_elements, spectrum_index, source_index, state, first_scan_params=None):
     if scan_list is not None:
         state.params.add_many("spectrum", spectrum_index, "scan_list", direct_params(scan_list))
     for scan_ordinal, scan in enumerate(scan_elements):
-        params = direct_params(scan)
+        params = first_scan_params if scan_ordinal == 0 and first_scan_params is not None else direct_params(scan)
         start = param_by_accession(params, "MS:1000016") or param_by_name(params, "scan start time")
         start_seconds = None if scan_ordinal == 0 else normalized_scalar_time(start, TIME_UNITS, state, "scan_start_time_unit", "spectrum", spectrum_index, source_index)
         injection = param_by_accession(params, "MS:1000927") or param_by_name(params, "ion injection time")
@@ -792,6 +1007,7 @@ def parse_precursors(element, owner, owner_index, source_index, state):
         activation_params = direct_params(activation)
         collision = param_by_accession(activation_params, "MS:1000045") or param_by_name(activation_params, "collision energy")
         raw_ref = precursor.get("spectrumRef")
+        precursor_row = state.writers["precursors"].total_rows
         state.writers["precursors"].append(
             {
                 "owner_kind": owner, "owner_index": owner_index, "precursor_ordinal": precursor_ordinal,
@@ -807,7 +1023,7 @@ def parse_precursors(element, owner, owner_index, source_index, state):
             }
         )
         if raw_ref:
-            state.spectrum_refs.append((owner, owner_index, precursor_ordinal, raw_ref, source_index))
+            state.spectrum_refs.append((owner, owner_index, precursor_ordinal, raw_ref, source_index, precursor_row))
         state.params.add_many(context, owner_index, "precursor", direct_params(precursor), owner=precursor_ordinal)
         state.params.add_many(context, owner_index, "isolation_window", isolation_params, owner=precursor_ordinal, skip=PROMOTED_ISOLATION_PARAMS)
         state.params.add_many(context, owner_index, "activation", activation_params, owner=precursor_ordinal, skip=PROMOTED_ACTIVATION_PARAMS)
@@ -849,7 +1065,10 @@ def parse_chromatogram(element, source_index, state):
         state.issues.add("error", "missing_chromatogram_id", "chromatogram id is missing", context="chromatogram", entity_index=chromatogram_index, source_index=source_index)
     polarity = 1 if param_by_accession(params, "MS:1000130") else -1 if param_by_accession(params, "MS:1000129") else 0
     type_param = next((p for p in params if p.get("accession") and p["accession"] not in {"MS:1000130", "MS:1000129"}), None)
-    arrays = parse_binary_arrays(child(element, "binaryDataArrayList"), "chromatogram", chromatogram_index, source_index, state)
+    arrays = parse_binary_arrays(
+        child(element, "binaryDataArrayList"), "chromatogram", chromatogram_index,
+        source_index, state, declared_array_length=as_int(element.get("defaultArrayLength")),
+    )
     primary = choose_primary_arrays(arrays, {"time", "intensity"})
     row = {
         "chromatogram_index": chromatogram_index, "source_index": source_index, "native_id_override": native_id,
@@ -878,7 +1097,9 @@ def parse_chromatogram(element, source_index, state):
         state.params.add_many("chromatogram", chromatogram_index, "product_isolation_window", isolation_params, owner=product_ordinal, skip=PROMOTED_ISOLATION_PARAMS)
 
 
-def parse_binary_arrays(array_list, context, entity_index, source_index, state):
+def parse_binary_arrays(array_list, context, entity_index, source_index, state, declared_array_length=None):
+    """Decode typed arrays, accepting empty bytes only for an explicit empty owner."""
+
     arrays = []
     default_processing = array_list.get("defaultDataProcessingRef") if array_list is not None else None
     for ordinal, array_element in enumerate(children(array_list, "binaryDataArray")):
@@ -913,17 +1134,37 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state):
         dtype_code = dtype_param.get("accession") if dtype_param else None
         compression_name = COMPRESSIONS.get(compression.get("accession")) if compression else "no compression"
         if raw_payload is not None and dtype_code in DTYPES and compression_name:
+            physical_dtype, numpy_dtype = DTYPES[dtype_code]
+            encoded_length = as_int(array_element.get("encodedLength"))
+            array_length = (
+                as_int(array_element.get("arrayLength"))
+                if array_element.get("arrayLength") is not None
+                else declared_array_length
+            )
+            is_declared_empty = (
+                binary is not None
+                and not encoded_text
+                and raw_payload == b""
+                and encoded_length == 0
+                and array_length == 0
+            )
             try:
-                physical_dtype, numpy_dtype = DTYPES[dtype_code]
-                if physical_dtype == "ascii":
-                    decoded = pyteomics_utils._default_compression_map[compression_name](raw_payload)
-                    data = bytes(decoded)
+                if is_declared_empty:
+                    # A zero-element array has no compressed stream to inflate.
+                    # Preserve its declared type as a correctly typed empty value.
+                    data = b"" if physical_dtype == "ascii" else np.empty(0, dtype=numpy_dtype)
+                elif not raw_payload and compression_name != "no compression":
+                    raise ValueError("empty compressed payload without an explicit zero-length array")
                 else:
-                    decoded = pyteomics_utils._default_compression_map[compression_name](raw_payload)
-                    if isinstance(decoded, np.ndarray):
-                        data = decoded.astype(numpy_dtype, copy=False)
+                    if physical_dtype == "ascii":
+                        decoded = decompress_payload(compression_name, raw_payload)
+                        data = bytes(decoded)
                     else:
-                        data = np.frombuffer(decoded, dtype=numpy_dtype).copy()
+                        decoded = decompress_payload(compression_name, raw_payload)
+                        if isinstance(decoded, np.ndarray):
+                            data = decoded.astype(numpy_dtype, copy=False)
+                        else:
+                            data = np.frombuffer(decoded, dtype=numpy_dtype).copy()
                 if role == "time":
                     unit_key = (unit_source or {}).get("unit_accession") or ((unit_source or {}).get("unit_name") or "").lower()
                     factor = TIME_UNITS.get(unit_key)
@@ -987,10 +1228,44 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state):
     return arrays
 
 
+_FAST_NUMPRESS = {
+    "MS-Numpress linear prediction compression": numpress.decode_linear,
+    "MS-Numpress positive integer compression": numpress.decode_pic,
+}
+_NUMPRESS_ZLIB_SUFFIX = " followed by zlib compression"
+
+
+def decompress_payload(compression_name, payload):
+    """Decompress one base64-decoded payload.
+
+    Plain zlib and the numba MS-Numpress linear/pic decoders bypass the
+    pyteomics wrappers. Numpress codecs stay gated on pyteomics/pynumpress
+    support. Valid one-value linear arrays are decoded directly on either path.
+    """
+    if compression_name == "zlib compression":
+        return zlib.decompress(payload)
+    if compression_name == "no compression":
+        return payload
+    plain_name = compression_name.removesuffix(_NUMPRESS_ZLIB_SUFFIX)
+    decoder = _FAST_NUMPRESS.get(plain_name)
+    codecs = pyteomics_utils._default_compression_map
+    if decoder is None:
+        return codecs[compression_name](payload)
+    codec = codecs[plain_name]
+    if plain_name != compression_name:
+        payload = zlib.decompress(payload)
+    if (decoder is numpress.decode_linear and len(payload) == 12) or numpress.available():
+        return decoder(payload)
+    return codec(payload)
+
+
 def round_intensity_half_away_from_zero(values):
     """Round finite intensity values to integral values without changing dtype."""
     result = np.array(values, copy=True)
     finite = np.isfinite(result)
+    if finite.all():
+        np.copysign(np.floor(np.abs(result) + 0.5), result, out=result)
+        return result
     finite_values = result[finite]
     result[finite] = np.copysign(np.floor(np.abs(finite_values) + 0.5), finite_values)
     return result
@@ -1106,7 +1381,12 @@ def finalize_text_reconstruction(conn, state, metadata):
     pairs = [(native_id, scan) for _, native_id, scan in state.spectrum_ids]
     template = infer_scan_template(pairs, placeholder_name="scan_number") if pairs and all(scan is not None for _, scan in pairs) else None
     if template:
-        conn.execute("UPDATE spectra SET native_id_override = NULL")
+        writer = state.writers.get("spectra")
+        if writer is not None and writer.deferred is not None:
+            rows = writer.deferred_table().num_rows
+            writer.replace_column("native_id_override", pa.nulls(rows, type=pa.string()))
+        else:
+            conn.execute("UPDATE spectra SET native_id_override = NULL")
         metadata["native_id_template"] = template
         set_metadata(conn, "native_id_template", template)
     else:
@@ -1120,48 +1400,88 @@ def finalize_text_reconstruction(conn, state, metadata):
 
 
 def resolve_precursor_references(conn, state):
+    """Resolve spectrumRef values to dense indexes without per-row UPDATEs.
+
+    A reference resolves only when exactly one selected spectrum carries that
+    native ID; ambiguous or missing references keep the raw override and record
+    an unresolved error, in source order.
+    """
     id_to_indices = defaultdict(list)
     for index, native_id, _ in state.spectrum_ids:
         if native_id:
             id_to_indices[native_id].append(index)
-    for owner, owner_index, ordinal, raw_ref, source_index in state.spectrum_refs:
+    resolved = []
+    for owner, owner_index, ordinal, raw_ref, source_index, row in state.spectrum_refs:
         matches = id_to_indices.get(raw_ref, [])
         if len(matches) == 1:
-            conn.execute(
-                "UPDATE precursors SET precursor_spectrum_index = ?, spectrum_ref_override = NULL WHERE owner_kind = ? AND owner_index = ? AND precursor_ordinal = ?",
-                [matches[0], owner, owner_index, ordinal],
-            )
+            resolved.append((owner, owner_index, ordinal, matches[0], row))
         else:
             state.issues.add("error", "unresolved_spectrum_reference", f"spectrum reference {raw_ref!r} resolved to {len(matches)} spectra", context="spectrum" if owner == SPECTRUM else "chromatogram", entity_index=owner_index, source_index=source_index, original=raw_ref)
+    if not resolved:
+        return
+    writer = state.writers["precursors"]
+    if writer.deferred is not None:
+        table = writer.deferred_table()
+        indexes = table.column("precursor_spectrum_index").to_pylist()
+        overrides = table.column("spectrum_ref_override").to_pylist()
+        for _, _, _, match, row in resolved:
+            indexes[row] = match
+            overrides[row] = None
+        writer.replace_column("precursor_spectrum_index", indexes)
+        writer.replace_column("spectrum_ref_override", overrides)
+        return
+    updates = pa.table(
+        {
+            "owner_kind": pa.array([item[0] for item in resolved], type=pa.uint8()),
+            "owner_index": pa.array([item[1] for item in resolved], type=pa.uint64()),
+            "precursor_ordinal": pa.array([item[2] for item in resolved], type=pa.uint32()),
+            "precursor_spectrum_index": pa.array([item[3] for item in resolved], type=pa.uint64()),
+        }
+    )
+    conn.register("_mzduck_resolved_refs", updates)
+    try:
+        conn.execute(
+            "UPDATE precursors SET precursor_spectrum_index = r.precursor_spectrum_index, spectrum_ref_override = NULL "
+            "FROM _mzduck_resolved_refs r WHERE precursors.owner_kind = r.owner_kind "
+            "AND precursors.owner_index = r.owner_index AND precursors.precursor_ordinal = r.precursor_ordinal"
+        )
+    finally:
+        conn.unregister("_mzduck_resolved_refs")
 
 
-def finalize_filter_string_reconstruction(conn, metadata):
-    rows = conn.execute(
-        """
-        SELECT
-            s.spectrum_index,
-            sc.filter_string_override,
-            p.isolation_target_mz,
-            p.collision_energy,
-            w.lower_mz,
-            w.upper_mz,
-            (
-                SELECT ep.name
-                FROM entity_params ep
-                WHERE ep.context='spectrum'
-                  AND ep.entity_index=s.spectrum_index
-                  AND ep.scope='activation'
-                  AND ep.owner_ordinal=p.precursor_ordinal
-                ORDER BY ep.param_ordinal
-                LIMIT 1
-            ) AS activation_name
-        FROM spectra s
-        JOIN scans sc ON sc.spectrum_index=s.spectrum_index AND sc.scan_ordinal=0
-        LEFT JOIN precursors p ON p.owner_kind=1 AND p.owner_index=s.spectrum_index AND p.precursor_ordinal=0
-        LEFT JOIN scan_windows w ON w.spectrum_index=s.spectrum_index AND w.scan_ordinal=0 AND w.window_ordinal=0
-        ORDER BY s.spectrum_index
-        """
-    ).fetchall()
+def finalize_filter_string_reconstruction(conn, metadata, scans_writer=None):
+    scans_relation = "scans"
+    deferred_scans = scans_writer is not None and scans_writer.deferred is not None
+    if deferred_scans:
+        scans_relation = "_mzduck_deferred_scans"
+        conn.register(scans_relation, scans_writer.deferred_table())
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT
+                s.spectrum_index,
+                sc.filter_string_override,
+                p.isolation_target_mz,
+                p.collision_energy,
+                w.lower_mz,
+                w.upper_mz,
+                a.activation_name
+            FROM spectra s
+            JOIN "{scans_relation}" sc ON sc.spectrum_index=s.spectrum_index AND sc.scan_ordinal=0
+            LEFT JOIN precursors p ON p.owner_kind=1 AND p.owner_index=s.spectrum_index AND p.precursor_ordinal=0
+            LEFT JOIN scan_windows w ON w.spectrum_index=s.spectrum_index AND w.scan_ordinal=0 AND w.window_ordinal=0
+            LEFT JOIN (
+                SELECT entity_index, owner_ordinal, arg_min(name, param_ordinal) AS activation_name
+                FROM entity_params
+                WHERE context='spectrum' AND scope='activation'
+                GROUP BY entity_index, owner_ordinal
+            ) a ON a.entity_index=s.spectrum_index AND a.owner_ordinal=p.precursor_ordinal
+            ORDER BY s.spectrum_index
+            """
+        ).fetchall()
+    finally:
+        if deferred_scans:
+            conn.unregister(scans_relation)
     if not rows or any(row[1] is None for row in rows):
         set_metadata(conn, "filter_string_encoding", "raw")
         return
@@ -1186,7 +1506,15 @@ def finalize_filter_string_reconstruction(conn, metadata):
     encoding = detector.encoding()
     set_metadata(conn, "filter_string_encoding", encoding)
     if encoding != "raw":
-        conn.execute("UPDATE scans SET filter_string_override=NULL WHERE scan_ordinal=0")
+        if deferred_scans:
+            table = scans_writer.deferred_table()
+            first_scan = pc.equal(table.column("scan_ordinal"), 0)
+            scans_writer.replace_column(
+                "filter_string_override",
+                pc.if_else(first_scan, pa.scalar(None, type=pa.string()), table.column("filter_string_override")),
+            )
+        else:
+            conn.execute("UPDATE scans SET filter_string_override=NULL WHERE scan_ordinal=0")
 
 
 def apply_duckdb_compression(conn, compression, level):

@@ -54,7 +54,8 @@ Important scope notes:
 
 - Python 3.10 or newer
 - standard runtime dependencies are installed automatically from `pyproject.toml`
-- `pynumpress` is only needed when importing mzML files whose binary arrays use MS-Numpress compression
+- `pynumpress` is only needed when importing mzML files whose binary arrays use MS-Numpress compression; the `numpress` extra also installs `numba`, which decodes MS-Numpress linear and positive-integer arrays about 5x faster with bit-identical results
+- mzDuck requires the DuckDB Python package 1.2 or newer. New `.mzduck` files use DuckDB storage version `v1.2.0`.
 
 ### Install from source
 

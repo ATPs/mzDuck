@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import json
 
@@ -13,8 +14,14 @@ MANIFEST_VERSION = 1
 
 
 def schema_spec() -> dict:
-    """Return the v4 contract, derived from the retained v3 contract."""
-    spec = copy.deepcopy(schema_v3.schema_spec())
+    """Return a private copy of the v4 contract (callers may mutate it)."""
+    return copy.deepcopy(_cached_schema_spec())
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_schema_spec() -> dict:
+    """Build the v4 contract once, derived from the retained v3 contract."""
+    spec = schema_v3.schema_spec()
     spec["schema_version"] = 4
     selected_ions = spec["relations"]["selected_ions"]["columns"]
     compact_mgf = spec["relations"]["mgf"]["columns"]
@@ -28,8 +35,9 @@ def schema_spec() -> dict:
 
 
 def relation_spec(name: str) -> dict:
+    """Return a private copy of the relation contract."""
     try:
-        return schema_spec()["relations"][name]
+        return copy.deepcopy(_cached_schema_spec()["relations"][name])
     except KeyError as exc:
         raise KeyError(f"Unknown mzDuck v4 relation: {name}") from exc
 

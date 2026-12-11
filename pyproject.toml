@@ -13,7 +13,7 @@ authors = [
     {name = "mzDuck contributors"}
 ]
 dependencies = [
-    "duckdb",
+    "duckdb>=1.2",
     "lxml",
     "numpy",
     "pandas",
@@ -25,6 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 numpress = [
     "pynumpress",
+    "numba",
 ]
 
 [project.scripts]

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import base64
 import json
+import zlib
 from copy import deepcopy
+from pathlib import Path
 
 import duckdb
 import numpy as np
@@ -123,6 +125,39 @@ def raw_fallback_mzml(tiny_mzml, tmp_path):
     path = tmp_path / "raw-fallback.mzML"
     tree.write(str(path), encoding="UTF-8", xml_declaration=True)
     return path, payload
+
+
+def empty_primary_arrays_mzml(
+    tiny_mzml, tmp_path, *, declared_length=0, array_length=None, payload=b"",
+    compression=("MS:1000574", "zlib compression"),
+):
+    """Replace one spectrum's primary arrays with explicitly typed payloads."""
+
+    tree = etree.parse(str(tiny_mzml))
+    spectrum = tree.find(f".//{Q('spectrum')}")
+    spectrum.set("defaultArrayLength", str(declared_length))
+    array_list = spectrum.find(Q("binaryDataArrayList"))
+    for array, dtype_accession, dtype_name, type_accession, type_name in zip(
+        list(array_list),
+        ("MS:1000523", "MS:1000521"),
+        ("64-bit float", "32-bit float"),
+        ("MS:1000514", "MS:1000515"),
+        ("m/z array", "intensity array"),
+    ):
+        array.clear()
+        array.set(
+            "encodedLength",
+            "0" if not payload else str(len(base64.b64encode(payload))),
+        )
+        if array_length is not None:
+            array.set("arrayLength", str(array_length))
+        cv(array, type_accession, type_name)
+        cv(array, *compression)
+        cv(array, dtype_accession, dtype_name)
+        etree.SubElement(array, Q("binary")).text = base64.b64encode(payload).decode("ascii")
+    path = tmp_path / "empty-primary-arrays.mzML"
+    tree.write(str(path), encoding="UTF-8", xml_declaration=True)
+    return path
 
 
 def fractional_intensity_mzml(tiny_mzml, tmp_path):
@@ -352,6 +387,55 @@ def test_raw_blob_fallback_warn_strict_export_and_validation(tiny_mzml, tmp_path
         MzDuckFile.from_mzml(source, tmp_path / "strict.mzduck", issue_mode="strict", compute_sha256=False)
 
 
+def test_declared_empty_zlib_arrays_remain_typed_in_mgf_compact(tiny_mzml, tmp_path):
+    """Zero-length arrays have no zlib stream but remain valid MGF arrays."""
+
+    source = empty_primary_arrays_mzml(tiny_mzml, tmp_path)
+    output = tmp_path / "empty-mgf.mzduck"
+    with MzDuckFile.from_mzml(
+        source, output, overwrite=True, ms2_mgf_only=True, compute_sha256=False,
+    ) as db:
+        spectrum = db.get_spectrum_by_index(0)
+        assert np.asarray(spectrum["mz"]).size == 0
+        assert np.asarray(spectrum["mz"]).dtype == np.dtype("<f4")
+        assert np.asarray(spectrum["intensity"]).size == 0
+        assert np.asarray(spectrum["intensity"]).dtype == np.dtype("<f4")
+        assert int(db.metadata()["unresolved_error_count"]) == 0
+    assert validate_path(output).valid
+
+
+@pytest.mark.parametrize(
+    "declared_length,array_length,payload",
+    [(1, None, b""), (1, None, b"not-zlib"), (0, 1, b"")],
+)
+def test_empty_or_corrupt_payload_is_not_accepted_for_nonempty_array(
+    tiny_mzml, tmp_path, declared_length, array_length, payload,
+):
+    """The empty-array exception requires an explicit zero-length declaration."""
+
+    source = empty_primary_arrays_mzml(
+        tiny_mzml, tmp_path, declared_length=declared_length,
+        array_length=array_length, payload=payload,
+    )
+    with pytest.raises(StrictImportError, match="raw_array_fallback"):
+        MzDuckFile.from_mzml(
+            source, tmp_path / f"invalid-{declared_length}-{len(payload)}.mzduck",
+            ms2_mgf_only=True, issue_mode="strict", compute_sha256=False,
+        )
+
+
+def test_empty_numpress_pic_payload_requires_an_explicit_zero_length(tiny_mzml, tmp_path):
+    pytest.importorskip("pynumpress")
+    source = empty_primary_arrays_mzml(
+        tiny_mzml, tmp_path, declared_length=1,
+        compression=("MS:1002313", "MS-Numpress positive integer compression"),
+    )
+    with pytest.raises(StrictImportError, match="raw_array_fallback"):
+        MzDuckFile.from_mzml(
+            source, tmp_path / "invalid-empty-pic.mzduck", issue_mode="strict", compute_sha256=False,
+        )
+
+
 def test_repair_is_only_deterministic_and_recorded(tiny_mzml, tmp_path):
     tree = etree.parse(str(tiny_mzml))
     tree.find(f".//{Q('spectrum')}").set("defaultArrayLength", "99")
@@ -378,3 +462,176 @@ def test_duplicate_scan_lookup_is_ambiguous_but_index_lookup_is_stable(tiny_mzml
             db.get_spectrum(1)
         assert db.get_spectrum_by_index(0)["source_index"] == 0
         assert db.get_spectrum_by_index(1)["source_index"] == 1
+
+
+def _precursor_rows(path):
+    conn = duckdb.connect(str(path), read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT owner_index, precursor_ordinal, precursor_spectrum_index, spectrum_ref_override "
+            "FROM precursors WHERE owner_kind=1 ORDER BY owner_index, precursor_ordinal"
+        ).fetchall()
+        issues = conn.execute(
+            "SELECT code, original_value_json FROM import_issues ORDER BY issue_index"
+        ).fetchall()
+    finally:
+        conn.close()
+    return rows, issues
+
+
+def test_precursor_references_resolve_in_bulk_and_keep_unresolved_raw(tiny_mzml, tmp_path):
+    from mzduck.import_v3 import convert_mzml_to_mzduck_v3
+
+    source = rich_mzml(tiny_mzml, tmp_path)
+    resolved_output = tmp_path / "refs-resolved.mzduck"
+    convert_mzml_to_mzduck_v3(source, resolved_output, compute_sha256=False)
+    rows, issues = _precursor_rows(resolved_output)
+    # The added precursor references the second spectrum (a forward reference).
+    assert (0, 1, 1, None) in rows
+    assert "unresolved_spectrum_reference" not in {code for code, _ in issues}
+
+    tree = etree.parse(str(source))
+    first, second = tree.findall(f".//{Q('spectrum')}")
+    precursors = first.find(Q("precursorList")).findall(Q("precursor"))
+    precursors[1].set("spectrumRef", "missing scan")
+    missing_source = tmp_path / "refs-missing.mzML"
+    tree.write(str(missing_source), encoding="UTF-8", xml_declaration=True)
+    missing_output = tmp_path / "refs-missing.mzduck"
+    convert_mzml_to_mzduck_v3(missing_source, missing_output, compute_sha256=False)
+    rows, issues = _precursor_rows(missing_output)
+    assert (0, 1, None, "missing scan") in rows
+    assert ("unresolved_spectrum_reference", '"missing scan"') in issues
+
+    # A duplicated native ID makes the reference ambiguous; it must not resolve.
+    precursors[1].set("spectrumRef", second.get("id"))
+    first.set("id", second.get("id"))
+    ambiguous_source = tmp_path / "refs-ambiguous.mzML"
+    tree.write(str(ambiguous_source), encoding="UTF-8", xml_declaration=True)
+    ambiguous_output = tmp_path / "refs-ambiguous.mzduck"
+    convert_mzml_to_mzduck_v3(ambiguous_source, ambiguous_output, compute_sha256=False)
+    rows, issues = _precursor_rows(ambiguous_output)
+    assert (0, 1, None, second.get("id")) in rows
+    codes = [code for code, _ in issues]
+    assert codes.index("duplicate_spectrum_id") < codes.index("unresolved_spectrum_reference")
+
+
+def test_new_duckdb_outputs_pin_storage_version_without_dead_blocks(tiny_mzml, tmp_path):
+    from mzduck.import_v3 import DUCKDB_STORAGE_VERSION, convert_mzml_to_mzduck_v3
+
+    for options in ({}, {"ms2_mgf_only": True}):
+        output = tmp_path / f'storage-"{len(options)}".mzduck'
+        convert_mzml_to_mzduck_v3(tiny_mzml, output, compute_sha256=False, **options)
+        conn = duckdb.connect(str(output), read_only=True)
+        try:
+            tags = conn.execute(
+                "SELECT tags FROM duckdb_databases() WHERE database_name = current_database()"
+            ).fetchone()[0]
+            block_size, free_blocks = conn.execute(
+                "SELECT block_size, free_blocks FROM pragma_database_size()"
+            ).fetchone()
+        finally:
+            conn.close()
+        assert tags["storage_version"].startswith(DUCKDB_STORAGE_VERSION)
+        # Tiny outputs are rewritten with small blocks and carry no dead blocks.
+        assert block_size == 16384
+        assert free_blocks <= 1
+        assert validate_path(output).valid
+
+
+def test_compacted_database_reports_its_own_storage_codecs(tmp_path):
+    from mzduck.import_v3 import convert_mzml_to_mzduck_v3, storage_codecs
+
+    source = Path(__file__).resolve().parents[1] / "examples/data/small.mzML"
+    output = tmp_path / "small.mzduck"
+    convert_mzml_to_mzduck_v3(source, output, compute_sha256=False)
+    with duckdb.connect(str(output), read_only=True) as conn:
+        assert conn.execute("SELECT block_size FROM pragma_database_size()").fetchone()[0] == 16384
+        recorded = conn.execute("SELECT value FROM run_metadata WHERE key='duckdb_storage_codecs'").fetchone()[0]
+        assert json.loads(recorded) == storage_codecs(conn)
+
+
+def test_fast_numpress_decoders_match_pynumpress_bit_for_bit():
+    pynumpress = pytest.importorskip("pynumpress")
+    pytest.importorskip("numba")
+    from mzduck import numpress
+
+    rng = np.random.default_rng(7)
+    for length in (0, 2, 3, 17, 300):
+        mz = np.sort(rng.uniform(100, 2000, length))
+        for fixed_point in (pynumpress.optimal_linear_fixed_point(mz) if length else 1000.0, 1e4):
+            encoded = np.asarray(pynumpress.encode_linear(mz, fixed_point), dtype=np.uint8)
+            expected = pynumpress.decode_linear(encoded)
+            actual = numpress.decode_linear(encoded)
+            assert actual.dtype == expected.dtype
+            assert np.array_equal(actual.view(np.uint64), expected.view(np.uint64))
+        counts = np.round(rng.exponential(1e5, length))
+        encoded = np.asarray(pynumpress.encode_pic(counts), dtype=np.uint8)
+        assert np.array_equal(numpress.decode_pic(encoded), pynumpress.decode_pic(encoded))
+    encoded = np.asarray(pynumpress.encode_linear(np.sort(rng.uniform(100, 2000, 50)), 1e4), dtype=np.uint8)
+    # pynumpress aborts the process on truncated input; the fast decoder raises.
+    for cut in (7, 11, 13, 14, 15):
+        with pytest.raises(ValueError):
+            numpress.decode_linear(encoded[:cut])
+    for cut in range(16, len(encoded)):
+        try:
+            numpress.decode_linear(encoded[:cut])
+        except ValueError:
+            pass
+
+
+@pytest.mark.parametrize("zlib_compressed", [False, True])
+def test_single_value_numpress_linear_array_imports(tiny_mzml, tmp_path, zlib_compressed):
+    pynumpress = pytest.importorskip("pynumpress")
+    tree = etree.parse(str(tiny_mzml))
+    spectrum = tree.find(f".//{Q('spectrum')}")
+    spectrum.set("defaultArrayLength", "1")
+    arrays = spectrum.find(Q("binaryDataArrayList"))
+    mz = binary_array([123.5], "<f8", "MS:1000514", "m/z array")
+    raw = bytes(pynumpress.encode_linear(np.array([123.5]), 1e4))
+    accession = "MS:1002746" if zlib_compressed else "MS:1002312"
+    name = "MS-Numpress linear prediction compression"
+    if zlib_compressed:
+        name += " followed by zlib compression"
+        raw = zlib.compress(raw)
+    compression = mz.find(f"{Q('cvParam')}[@accession='MS:1000576']")
+    compression.set("accession", accession)
+    compression.set("name", name)
+    encoded = base64.b64encode(raw).decode("ascii")
+    mz.set("encodedLength", str(len(encoded)))
+    mz.find(Q("binary")).text = encoded
+    arrays[:] = [mz, binary_array([42.0], "<f4", "MS:1000515", "intensity array")]
+    source = tmp_path / "single-linear.mzML"
+    tree.write(str(source), encoding="UTF-8", xml_declaration=True)
+    with MzDuckFile.from_mzml(
+        source, tmp_path / "single-linear.mzduck", issue_mode="strict", compute_sha256=False,
+    ) as db:
+        np.testing.assert_array_equal(db.get_spectrum_by_index(0)["mz"], [123.5])
+
+
+def test_numpress_falls_back_if_numba_cannot_import(monkeypatch):
+    pynumpress = pytest.importorskip("pynumpress")
+    from mzduck import numpress
+    from mzduck.import_v3 import decompress_payload
+
+    def import_unavailable(name):
+        assert name == "numba"
+        raise ImportError("numba's LLVM library is unavailable")
+
+    raw = bytes(pynumpress.encode_linear(np.array([123.5, 124.0]), 1e4))
+    numpress.available.cache_clear()
+    monkeypatch.setattr(numpress.importlib, "import_module", import_unavailable)
+    try:
+        actual = decompress_payload("MS-Numpress linear prediction compression", raw)
+        np.testing.assert_array_equal(actual, [123.5, 124.0])
+    finally:
+        numpress.available.cache_clear()
+
+
+def test_schema_relation_specs_are_independent_copies():
+    from mzduck import schema_v3, schema_v4
+
+    for schema in (schema_v3, schema_v4):
+        before = schema.relation_schema_sha256("spectra")
+        relation = schema.relation_spec("spectra")
+        relation["columns"][0][1] = "VARCHAR"
+        assert schema.relation_schema_sha256("spectra") == before

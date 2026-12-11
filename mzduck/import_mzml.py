@@ -44,6 +44,7 @@ def convert_mzml_to_mzduck(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    _temporary_output=False,
 ):
     """Convert one mzML run into a schema-v4 mzDuck database."""
     indexes = list(index or ())
@@ -72,6 +73,7 @@ def convert_mzml_to_mzduck(
         round_intensity=round_intensity,
         mz_precision=mz_precision,
         intensity_precision=intensity_precision,
+        _temporary_output=_temporary_output,
     )
     return result.path
 
@@ -204,6 +206,7 @@ def convert_mzml_to_mgf_parquet(
                 intensity_precision=intensity_precision,
                 start_scan=start_scan,
                 end_scan=end_scan,
+                _temporary_output=True,
             )
         except ValueError as exc:
             if str(exc) in {
