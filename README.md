@@ -308,7 +308,7 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 - This command writes one Parquet file, not a Parquet container.
 - Schema-version 2 MGF Parquet output contains ten columns: `spectrum_index`, `scan_number`, `source_index`, precursor fields, `title`, second-based `rt_seconds`, and the m/z/intensity arrays. It records `mzduck_mgf_schema_version=2` and does not include `rt` or `rt_unit`.
 - The stored `title` column contains only the file-name title source. `export-mgf` uses a unique non-null `scan_number` in `TITLE`; missing or duplicated scans fall back to the unique dense `spectrum_index`. Older nine-column files fall back to `source_index`, and already-complete legacy titles are preserved.
-- Default 0.2.4 MGF Parquet files use `FLOAT[]` for both peak-array columns. Readers that require `DOUBLE[]` should use `--mz64 --inten64`.
+- MGF Parquet files use `FLOAT[]` for both peak-array columns by default. Readers that require `DOUBLE[]` should use `--mz64 --inten64`.
 
 ### `mzduck export-mgf`
 

@@ -224,3 +224,7 @@ This is the single rolling key-change log for the repository. Append new dated s
 - declared the DuckDB Python 1.2 minimum and verified DuckDB, container Parquet, and MGF Parquet output with 1.2.0
 - bundled the upstream Apache-2.0 notice and license for the adapted Numpress code
 - passed all 102 tests and verified row-level equivalence and zero validation issues for PRIDE `1555082`
+
+## 2026-12-11 17:06 Asia/Shanghai
+
+- bumped the package and CLI to `0.2.5` and prepared GitHub release notes for the mzML import and DuckDB storage updates

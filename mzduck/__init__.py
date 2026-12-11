@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 from .file import AmbiguousLookupError, MzDuckFile
 from .examples import example_data_path

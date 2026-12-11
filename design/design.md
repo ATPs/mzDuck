@@ -2,7 +2,7 @@
 
 ## Scope and compatibility
 
-mzDuck is a DuckDB-native analysis container for mzML data. Package 0.2.4 writes only `schema_version=4`. Readers accept real schema-v2 and schema-v3 DuckDB files through compatibility adapters; schema v1 is not supported. The bundled `tiny.mzduck` remains a schema-v3 compatibility fixture and `tiny-v2.mzduck` is the historical v2 fixture. The obsolete schema-v2 writer and its private helpers have been removed; v2 remains fully supported as a read, validation, and export input.
+mzDuck is a DuckDB-native analysis container for mzML data. The current writer produces files with `schema_version=4`. Readers accept real schema-v2 and schema-v3 DuckDB files through compatibility adapters; schema v1 is not supported. The bundled `tiny.mzduck` remains a schema-v3 compatibility fixture and `tiny-v2.mzduck` is the historical v2 fixture. The obsolete schema-v2 writer and its private helpers have been removed; v2 remains fully supported as a read, validation, and export input.
 
 The CLI exposes the installed package version through `mzduck --version`.
 Top-level help documents workflows, profiles, storage defaults, compatibility,
