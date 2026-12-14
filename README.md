@@ -250,6 +250,8 @@ mzduck convert input.withMS1.mzML -o output.window.mzduck --start-scan 1000 --en
 | `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero rounding of finite intensity-array values before selected dtype conversion. Default: enabled. |
 | `--mz32`, `--mz64` | Store all decoded m/z arrays as float32 or float64. Default: `--mz32`. |
 | `--inten32`, `--inten64` | Store all decoded intensity arrays as float32 or float64. Default: `--inten32`. |
+| `--mz-mantissa-bits N` | Round stored m/z values half away from zero to N explicit mantissa bits (1-52; relative error at most 2^-(N+1)). `23` keeps full float32, `52` full float64. Default: `20` (at most 0.48 ppm). |
+| `--intensity-mantissa-bits N` | Round stored intensity values to N explicit mantissa bits, after `--round-intensity`. `23` keeps full float32. Default: `13` (relative error at most 6.1e-5). |
 | `--index {spectrum,scan,id}` | Create an index; repeat for multiple targets. |
 | `--issue-mode {warn,strict,repair}` | Select content-error handling. Default: `warn`. |
 | `--index-scan` | Create the scan-number index. |
@@ -300,6 +302,8 @@ mzduck mzml-mgf input.mzML.gz -o output.mgf.parquet --overwrite
 | `--round-intensity`, `--no-round-intensity` | Enable or disable half-away-from-zero intensity-array rounding before selected dtype conversion. Default: enabled. |
 | `--mz32`, `--mz64` | Write `mz_array` as `FLOAT[]` or `DOUBLE[]`. Default: `--mz32`. |
 | `--inten32`, `--inten64` | Write `intensity_array` as `FLOAT[]` or `DOUBLE[]`. Default: `--inten32`. |
+| `--mz-mantissa-bits N` | Round `mz_array` values to N explicit mantissa bits (1-52). `23` keeps full float32. Default: `20`. |
+| `--intensity-mantissa-bits N` | Round `intensity_array` values to N explicit mantissa bits (1-52). `23` keeps full float32. Default: `13`. |
 | `--start-scan` | Inclusive lower `scan_number` bound. |
 | `--end-scan` | Inclusive upper `scan_number` bound. |
 

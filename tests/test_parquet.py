@@ -260,8 +260,10 @@ def test_cli_mzml_mgf_writes_single_self_describing_parquet(tiny_mzml, tmp_path)
     assert parquet_format_version(output) == 2
     assert parquet_kv_metadata(output) == {
         "mzduck_intensity_dtype": "float32",
+        "mzduck_intensity_mantissa_bits": "13",
         "mzduck_mgf_schema_version": "2",
         "mzduck_mz_dtype": "float32",
+        "mzduck_mz_mantissa_bits": "20",
         "mzduck_parquet_version": "v2",
         "mzduck_round_intensity": "true",
     }
@@ -281,14 +283,20 @@ def test_cli_mzml_mgf_can_disable_parquet_v2_and_intensity_rounding(tiny_mzml, t
             "--overwrite",
             "--no-parquet-v2",
             "--no-round-intensity",
+            "--mz-mantissa-bits",
+            "23",
+            "--intensity-mantissa-bits",
+            "23",
         ]
     ) == 0
 
     assert parquet_format_version(output) == 1
     assert parquet_kv_metadata(output) == {
         "mzduck_intensity_dtype": "float32",
+        "mzduck_intensity_mantissa_bits": "23",
         "mzduck_mgf_schema_version": "2",
         "mzduck_mz_dtype": "float32",
+        "mzduck_mz_mantissa_bits": "23",
         "mzduck_parquet_version": "v1",
         "mzduck_round_intensity": "false",
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import operator
 import os
 import re
 import sys
@@ -57,6 +58,10 @@ DTYPES = {
     "MS:1001479": ("ascii", None),
 }
 FLOAT_DTYPE_CODES = {32: ("f32", np.dtype("<f4")), 64: ("f64", np.dtype("<f8"))}
+# Default explicit-mantissa bits kept for stored m/z and intensity arrays
+# (relative error at most 2**-21 = 4.8e-7 and 2**-14 = 6.1e-5).
+DEFAULT_MZ_MANTISSA_BITS = 20
+DEFAULT_INTENSITY_MANTISSA_BITS = 13
 COMPRESSIONS = {
     "MS:1000576": "no compression",
     "MS:1000574": "zlib compression",
@@ -559,6 +564,8 @@ def convert_mzml_to_mzduck_v3(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+    intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
     _preserve_array_precision=False,
     mgf_title_source=None,
     _temporary_output=False,
@@ -582,6 +589,8 @@ def convert_mzml_to_mzduck_v3(
         round_intensity=bool(round_intensity),
         mz_precision=None if _preserve_array_precision else normalize_array_precision(mz_precision, "m/z"),
         intensity_precision=None if _preserve_array_precision else normalize_array_precision(intensity_precision, "intensity"),
+        mz_mantissa_bits=None if _preserve_array_precision else normalize_mantissa_bits(mz_mantissa_bits, "m/z"),
+        intensity_mantissa_bits=None if _preserve_array_precision else normalize_mantissa_bits(intensity_mantissa_bits, "intensity"),
     )
     staging = output.with_name(f".{output.name}.v3-staging.{uuid.uuid4().hex}.duckdb")
     compact = output.with_name(f".{output.name}.v3-compact.{uuid.uuid4().hex}.duckdb")
@@ -804,6 +813,8 @@ def build_initial_metadata(source, output, compute_sha256, options, compression,
             "intensity_rounding": "half_away_from_zero" if options["round_intensity"] else "none",
             "mz_array_precision": precision_name(options["mz_precision"]),
             "intensity_array_precision": precision_name(options["intensity_precision"]),
+            "mz_mantissa_bits": mantissa_bits_name(options["mz_mantissa_bits"]),
+            "intensity_mantissa_bits": mantissa_bits_name(options["intensity_mantissa_bits"]),
             "mgf_title_source": mgf_title_source or output.stem,
             "source_compression": source_compression_for_path(source),
             "import_options": json.dumps(options, sort_keys=True, separators=(",", ":")),
@@ -1205,6 +1216,7 @@ def parse_binary_arrays(array_list, context, entity_index, source_index, state, 
         ):
             precision = state.options[f"{role}_precision"]
             physical_dtype, data = convert_array_precision(data, precision)
+            data = round_float_mantissa(data, state.options.get(f"{role}_mantissa_bits"))
         definition = {
             "context": context, "role": role,
             "accession": type_param.get("accession") if type_param else None,
@@ -1261,13 +1273,71 @@ def decompress_payload(compression_name, payload):
 
 def round_intensity_half_away_from_zero(values):
     """Round finite intensity values to integral values without changing dtype."""
-    result = np.array(values, copy=True)
-    finite = np.isfinite(result)
-    if finite.all():
-        np.copysign(np.floor(np.abs(result) + 0.5), result, out=result)
-        return result
-    finite_values = result[finite]
-    result[finite] = np.copysign(np.floor(np.abs(finite_values) + 0.5), finite_values)
+    array = np.asarray(values)
+    finite = np.isfinite(array)
+    finite_values = array if finite.all() else array[finite]
+    fraction, whole = np.modf(np.abs(finite_values))
+    whole += fraction >= 0.5
+    np.copysign(whole, finite_values, out=whole)
+    if finite_values is array:
+        return whole
+    result = array.copy()
+    result[finite] = whole
+    return result
+
+
+_MANTISSA_LAYOUT = {
+    np.dtype(np.float32): (23, np.uint32, 32),
+    np.dtype(np.float64): (52, np.uint64, 64),
+}
+
+
+def normalize_mantissa_bits(value, label):
+    """Return a supported explicit-mantissa bit count (1-52), or None for no rounding."""
+    if value is None:
+        return None
+    try:
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError
+        bits = int(value) if isinstance(value, str) else operator.index(value)
+    except (TypeError, ValueError) as exc:
+        raise UsageError(f"{label} mantissa bits must be an integer from 1 to 52, got {value!r}") from exc
+    if not 1 <= bits <= 52:
+        raise UsageError(f"{label} mantissa bits must be an integer from 1 to 52, got {value!r}")
+    return bits
+
+
+def mantissa_bits_name(bits):
+    """Metadata spelling of a mantissa policy: the bit count, or ``full``."""
+    return "full" if bits is None else str(int(bits))
+
+
+def round_float_mantissa(values, bits):
+    """Round normal float32/float64 values to ``bits`` explicit mantissa bits.
+
+    Rounds half away from zero on the stored bit pattern and keeps the dtype,
+    so the relative change is at most 2**-(bits + 1). Preserve subnormal,
+    zero, nonfinite and overflow-prone values. Bit counts at or above the
+    dtype's mantissa width (23 for float32, 52 for float64) retain full precision.
+    """
+    array = np.asarray(values)
+    layout = _MANTISSA_LAYOUT.get(array.dtype)
+    if bits is None or layout is None or array.size == 0:
+        return array
+    width, unsigned, total = layout
+    if bits >= width:
+        return array
+    drop = width - int(bits)
+    array = np.ascontiguousarray(array)
+    raw = array.view(unsigned).copy()
+    normal = np.isfinite(array) & (np.abs(array) >= np.finfo(array.dtype).tiny)
+    half = unsigned(1 << (drop - 1))
+    keep = unsigned(((1 << total) - 1) ^ ((1 << drop) - 1))
+    raw[normal] = (raw[normal] + half) & keep
+    result = raw.view(array.dtype)
+    overflow = normal & ~np.isfinite(result)
+    if overflow.any():
+        result[overflow] = array[overflow]
     return result
 
 
@@ -1601,6 +1671,8 @@ def finalize_metadata(conn, state, issues, metadata, profile):
             "ion_injection_time_unit": "millisecond",
             "mz_array_precision": precision_name(state.options["mz_precision"]),
             "intensity_array_precision": precision_name(state.options["intensity_precision"]),
+            "mz_mantissa_bits": mantissa_bits_name(state.options.get("mz_mantissa_bits")),
+            "intensity_mantissa_bits": mantissa_bits_name(state.options.get("intensity_mantissa_bits")),
         },
         "source": {
             "filename": metadata.get("source_filename"), "size_bytes": as_int(metadata.get("source_size_bytes")),
@@ -1622,6 +1694,9 @@ def feature_list(conn, state, profile):
     )
     if state.options["round_intensity"]:
         features.append("rounded_intensity")
+    for role in ("mz", "intensity"):
+        if state.options.get(f"{role}_mantissa_bits") is not None:
+            features.append(f"{role}_mantissa_{state.options[f'{role}_mantissa_bits']}")
     if state.included_spectra:
         features.append("spectra")
         representations = {row[0] for row in conn.execute("SELECT DISTINCT representation FROM spectra").fetchall()} if profile == "full" else {1}

@@ -14,7 +14,12 @@ from .schema import (
     table_count,
     table_exists,
 )
-from .import_v3 import convert_mzml_to_mzduck_v3
+from .import_v3 import (
+    DEFAULT_INTENSITY_MANTISSA_BITS,
+    DEFAULT_MZ_MANTISSA_BITS,
+    convert_mzml_to_mzduck_v3,
+    mantissa_bits_name,
+)
 from .parquet_v3 import convert_mzml_to_parquet_v3
 
 
@@ -44,6 +49,8 @@ def convert_mzml_to_mzduck(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+    intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
     _temporary_output=False,
 ):
     """Convert one mzML run into a schema-v4 mzDuck database."""
@@ -73,6 +80,8 @@ def convert_mzml_to_mzduck(
         round_intensity=round_intensity,
         mz_precision=mz_precision,
         intensity_precision=intensity_precision,
+        mz_mantissa_bits=mz_mantissa_bits,
+        intensity_mantissa_bits=intensity_mantissa_bits,
         _temporary_output=_temporary_output,
     )
     return result.path
@@ -107,6 +116,8 @@ def convert_mzml_to_parquet(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+    intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
     index=(),
     index_scan=False,
     index_scan_number=False,
@@ -138,6 +149,8 @@ def convert_mzml_to_parquet(
         round_intensity=round_intensity,
         mz_precision=mz_precision,
         intensity_precision=intensity_precision,
+        mz_mantissa_bits=mz_mantissa_bits,
+        intensity_mantissa_bits=intensity_mantissa_bits,
         compute_sha256=compute_sha256,
         indexes=indexes,
         issue_mode=issue_mode,
@@ -168,6 +181,8 @@ def convert_mzml_to_mgf_parquet(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+    intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
     start_scan=None,
     end_scan=None,
     _return_issue_count=False,
@@ -204,6 +219,8 @@ def convert_mzml_to_mgf_parquet(
                 round_intensity=round_intensity,
                 mz_precision=mz_precision,
                 intensity_precision=intensity_precision,
+                mz_mantissa_bits=mz_mantissa_bits,
+                intensity_mantissa_bits=intensity_mantissa_bits,
                 start_scan=start_scan,
                 end_scan=end_scan,
                 _temporary_output=True,
@@ -242,6 +259,8 @@ def convert_mzml_to_mgf_parquet(
                     "mzduck_round_intensity": str(bool(round_intensity)).lower(),
                     "mzduck_mz_dtype": f"float{int(mz_precision)}",
                     "mzduck_intensity_dtype": f"float{int(intensity_precision)}",
+                    "mzduck_mz_mantissa_bits": mantissa_bits_name(mz_mantissa_bits),
+                    "mzduck_intensity_mantissa_bits": mantissa_bits_name(intensity_mantissa_bits),
                 },
             )
         finally:

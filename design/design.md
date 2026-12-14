@@ -62,6 +62,22 @@ records the selected storage. `round_intensity=False` and
 `--no-round-intensity` preserve decoded intensity values before the selected
 dtype conversion.
 
+After the dtype conversion, finite m/z and intensity values are rounded half
+away from zero on the stored bit pattern to `mz_mantissa_bits` (default 20)
+and `intensity_mantissa_bits` (default 13) explicit mantissa bits
+(`round_float_mantissa`, which keeps the dtype). Subnormal values, zero, NaN,
+infinities, and values that would overflow are unchanged. Bit counts at or above
+the dtype width (23 for float32, 52 for float64) mean no rounding, as does
+`None` in Python. Integral
+intensities stay integral: integers below 2^14 already fit in 13 explicit bits
+and are unchanged, and larger values round to multiples of a power of two. The policy is stored in run metadata,
+the manifest normalization fields and features (`mz_mantissa_20`,
+`intensity_mantissa_13`), and MGF Parquet KV metadata. Validation applies the same
+rounding rule in the full and compact profiles and reports
+`mantissa_bits_exceeded` for values that would change. Semantic diff compares
+stored arrays at their declared precision and accounts for midpoint ambiguity
+when the bit counts or storage dtypes differ.
+
 If an array cannot be decoded without guessing, mzDuck stores the bytes after base64 decoding but before decompression/interpretation. `raw_encoding_json` identifies this as `base64-decoded-encoded-bytes` and retains the compression accessions and encoded length. A raw fallback is an unresolved content error, so warn mode keeps the container but validation and CLI exit status report failure; strict mode stops at the first error. mzML export puts the stored bytes and encoding descriptors back into a binary data array without interpreting them.
 
 ## Import issue policies

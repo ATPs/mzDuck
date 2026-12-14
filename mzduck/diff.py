@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import tempfile
 from collections import Counter
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -14,7 +14,12 @@ from lxml import etree
 
 from .errors import UsageError
 from .file import MzDuckFile
-from .import_v3 import convert_mzml_to_mzduck_v3, round_intensity_half_away_from_zero
+from .import_v3 import (
+    convert_mzml_to_mzduck_v3,
+    normalize_mantissa_bits,
+    round_float_mantissa,
+    round_intensity_half_away_from_zero,
+)
 
 
 HEADER_KEYS = (
@@ -106,26 +111,25 @@ def diff_paths(left, right, *, ppm=None, atol=None, rtol=None, max_issues=100):
         compare_repairs(left_handle, "left", report)
         compare_repairs(right_handle, "right", report)
         compare_headers(left_handle, right_handle, report)
-        left_rounded = has_rounded_intensity(left_handle)
-        right_rounded = has_rounded_intensity(right_handle)
-        left_spectra = list(left_handle.iter_spectra())
-        right_spectra = list(right_handle.iter_spectra())
+        left_spectra = comparable_spectra(left_handle)
+        right_spectra = comparable_spectra(right_handle)
         left_chromatograms = list(left_handle.iter_chromatograms())
         right_chromatograms = list(right_handle.iter_chromatograms())
-        if left_rounded != right_rounded:
-            if left_rounded:
-                right_spectra = round_entity_intensities(right_spectra)
-                right_chromatograms = round_entity_intensities(right_chromatograms)
-            else:
-                left_spectra = round_entity_intensities(left_spectra)
-                left_chromatograms = round_entity_intensities(left_chromatograms)
         mz_precision = comparison_precision(left_handle, right_handle, "mz")
         intensity_precision = comparison_precision(left_handle, right_handle, "intensity")
         if mz_precision or intensity_precision:
-            left_spectra = cast_entity_arrays(left_spectra, mz_precision, intensity_precision)
-            right_spectra = cast_entity_arrays(right_spectra, mz_precision, intensity_precision)
-            left_chromatograms = cast_entity_arrays(left_chromatograms, mz_precision, intensity_precision)
-            right_chromatograms = cast_entity_arrays(right_chromatograms, mz_precision, intensity_precision)
+            left_spectra = normalize_array_dtype_metadata(left_spectra, mz_precision, intensity_precision)
+            right_spectra = normalize_array_dtype_metadata(right_spectra, mz_precision, intensity_precision)
+            left_chromatograms = normalize_array_dtype_metadata(left_chromatograms, mz_precision, intensity_precision)
+            right_chromatograms = normalize_array_dtype_metadata(right_chromatograms, mz_precision, intensity_precision)
+        options = replace(
+            options,
+            intensity_rounding=(has_rounded_intensity(left_handle), has_rounded_intensity(right_handle)),
+            mantissa_bits={
+                role: (declared_mantissa_bits(left_handle, role), declared_mantissa_bits(right_handle, role))
+                for role in ("mz", "intensity")
+            },
+        )
         compare_entities(
             left_spectra,
             right_spectra,
@@ -181,6 +185,8 @@ class DiffOptions:
     ppm: float | None = None
     atol: float | None = None
     rtol: float | None = None
+    intensity_rounding: tuple[bool, bool] = (False, False)
+    mantissa_bits: dict[str, tuple[int | None, int | None]] = field(default_factory=dict)
 
     def __post_init__(self):
         for name in ("ppm", "atol", "rtol"):
@@ -194,6 +200,21 @@ def is_mzml(path):
     return name.endswith(".mzml") or name.endswith(".mzml.gz")
 
 
+def comparable_spectra(handle):
+    spectra = list(handle.iter_spectra())
+    if handle.metadata().get("profile") == "mgf-compact":
+        for spectrum in spectra:
+            spectrum["arrays"] = [
+                {
+                    "role": role,
+                    "dtype": "f32" if spectrum[role].dtype == np.float32 else "f64",
+                    "data": spectrum[role],
+                }
+                for role in ("mz", "intensity")
+            ]
+    return spectra
+
+
 def has_rounded_intensity(handle):
     return handle.metadata().get("intensity_rounding") == "half_away_from_zero"
 
@@ -201,6 +222,95 @@ def has_rounded_intensity(handle):
 def declared_array_precision(handle, role):
     value = handle.metadata().get(f"{role}_array_precision")
     return {"float32": 32, "float64": 64}.get(value)
+
+
+def declared_mantissa_bits(handle, role):
+    value = handle.metadata().get(f"{role}_mantissa_bits")
+    try:
+        return normalize_mantissa_bits(value, role) if value != "full" else None
+    except UsageError:
+        return None
+
+
+def normalize_array_pair(left, right, options):
+    role = left.get("role")
+    bits = options.mantissa_bits.get(role)
+    if bits is None or left.get("dtype") not in {"f32", "f64"}:
+        return left, right
+    left_source, right_source = left["data"], right["data"]
+    left = cast_array_data(left)
+    right = cast_array_data(right)
+    if left_source is None or right_source is None:
+        return left, right
+    if role == "intensity":
+        left_rounded, right_rounded = options.intensity_rounding
+        if left_rounded != right_rounded:
+            if left_rounded:
+                return left, reconcile_array_rounding(right, right_source, bits[1], left, bits[0], round_intensity=True)
+            return reconcile_array_rounding(left, left_source, bits[0], right, bits[1], round_intensity=True), right
+    if not any(bits):
+        return left, right
+    dtype = left["data"].dtype
+    if dtype == np.float32:
+        if left_source.dtype == np.float64 and right_source.dtype == np.float32:
+            return reconcile_array_rounding(left, left_source, bits[0], right, bits[1]), right
+        if right_source.dtype == np.float64 and left_source.dtype == np.float32:
+            return left, reconcile_array_rounding(right, right_source, bits[1], left, bits[0])
+    width = np.finfo(dtype).nmant
+    left_bits, right_bits = (min(value or width, width) for value in bits)
+    if left_bits == right_bits:
+        return left, right
+    if left_bits < right_bits:
+        return left, reconcile_array_rounding(right, right_source, bits[1], left, left_bits)
+    return reconcile_array_rounding(left, left_source, bits[0], right, right_bits), right
+
+
+def reconcile_array_rounding(source, stored_values, source_bits, target, target_bits, *, round_intensity=False):
+    """Apply the target policy to values compatible with the stored array."""
+    observed = target["data"]
+    floating = np.issubdtype(stored_values.dtype, np.floating)
+
+    def target_rounding(values):
+        if round_intensity and floating:
+            values = round_intensity_half_away_from_zero(values)
+        with np.errstate(over="ignore", under="ignore"):
+            return round_float_mantissa(values.astype(observed.dtype, copy=False), target_bits)
+
+    converted = target_rounding(stored_values)
+    if (
+        converted.shape != observed.shape
+        or not floating or source_bits is None or source_bits >= np.finfo(stored_values.dtype).nmant
+    ):
+        return {**source, "data": converted}
+
+    candidates = np.isfinite(stored_values) & np.isfinite(observed) & (converted != observed)
+    if not candidates.any():
+        return {**source, "data": converted}
+    signed = stored_values[candidates]
+    stored = np.abs(signed)
+    wanted = np.abs(observed[candidates])
+    mantissa, exponent = np.frexp(stored)
+    significand = np.ldexp(mantissa, source_bits + 1)
+    tiny = np.finfo(stored.dtype).tiny
+    rounded = (stored >= tiny) & (significand == np.trunc(significand))
+    # The lower midpoint belongs to this magnitude under half-away rounding.
+    # The upper midpoint belongs to the next magnitude. At powers of two the
+    # spacing below the stored value is half the spacing above it.
+    half_step = np.ldexp(rounded.astype(stored.dtype), exponent - source_bits - 2)
+    lower_step = np.where(mantissa == 0.5, half_step * 0.5, half_step)
+    lower = stored - np.where(stored == tiny, 0.0, lower_step)
+    upper = np.where(rounded, np.nextafter(stored + half_step, stored.dtype.type(0)), stored)
+    first, last = target_rounding(lower), target_rounding(upper)
+    valid = (
+        ((wanted == 0) | (np.signbit(observed[candidates]) == np.signbit(signed)))
+        & (first <= wanted) & (wanted <= last)
+        & (round_float_mantissa(wanted, target_bits) == wanted)
+    )
+    if round_intensity:
+        valid &= wanted == np.trunc(wanted)
+    converted = converted.copy()
+    converted[candidates] = np.where(valid, observed[candidates], converted[candidates])
+    return {**source, "data": converted}
 
 
 def comparison_precision(left, right, role):
@@ -212,7 +322,7 @@ def comparison_precision(left, right, role):
     return None
 
 
-def cast_entity_arrays(entities, mz_precision, intensity_precision):
+def normalize_array_dtype_metadata(entities, mz_precision, intensity_precision):
     precisions = {"mz": mz_precision, "intensity": intensity_precision}
     converted = []
     for entity in entities:
@@ -222,31 +332,22 @@ def cast_entity_arrays(entities, mz_precision, intensity_precision):
             array = dict(array)
             precision = precisions.get(array.get("role"))
             if precision and array.get("dtype") in {"f32", "f64", "i32", "i64"}:
-                array["data"] = np.asarray(
-                    array["data"], dtype=np.float32 if precision == 32 else np.float64
-                )
                 array["dtype"] = "f32" if precision == 32 else "f64"
-                array["source_dtype_accession"] = "MS:1000521" if precision == 32 else "MS:1000523"
-                array["source_dtype_name"] = "32-bit float" if precision == 32 else "64-bit float"
+                if "source_dtype_accession" in array:
+                    array["source_dtype_accession"] = "MS:1000521" if precision == 32 else "MS:1000523"
+                    array["source_dtype_name"] = "32-bit float" if precision == 32 else "64-bit float"
             arrays.append(array)
         entity["arrays"] = arrays
         converted.append(entity)
     return converted
 
 
-def round_entity_intensities(entities):
-    rounded = []
-    for entity in entities:
-        entity = dict(entity)
-        arrays = []
-        for array in entity.get("arrays", []):
-            array = dict(array)
-            if array.get("role") == "intensity" and array.get("dtype") in {"f32", "f64"}:
-                array["data"] = round_intensity_half_away_from_zero(array["data"])
-            arrays.append(array)
-        entity["arrays"] = arrays
-        rounded.append(entity)
-    return rounded
+def cast_array_data(array):
+    dtype = {"f32": np.float32, "f64": np.float64}.get(array.get("dtype"))
+    if dtype is None or array["data"] is None:
+        return array
+    data = np.asarray(array["data"], dtype=dtype)
+    return {**array, "data": data}
 
 
 def compare_repairs(handle, side, report):
@@ -318,17 +419,35 @@ def compare_value(expected, actual, path, report, options):
 def compare_unordered(expected, actual, path, report, options, order_code, signature):
     expected_order = [signature(item) for item in expected]
     actual_order = [signature(item) for item in actual]
-    if Counter(expected_order) != Counter(actual_order):
+    counts = Counter(expected_order)
+    if counts != Counter(actual_order):
         report.add("difference", "content", path, "unordered content differs", expected_order, actual_order)
         return
     if expected_order != actual_order:
         report.add("info", order_code, path, "content is equal but order differs")
-    expected_by_key = sorted(expected, key=lambda item: repr(stable_value(item)))
-    actual_by_key = sorted(actual, key=lambda item: repr(stable_value(item)))
+
+    def sort_key(item):
+        if order_code != "array_order":
+            return repr(stable_value(item))
+        key = signature(item)
+        if counts[key] == 1:
+            return (repr(key),)
+        fields = {name: value for name, value in item.items() if name != "data"}
+        data = item["data"]
+        if isinstance(data, np.ndarray):
+            # Numeric ordering survives rounding across a decimal digit boundary.
+            values = tuple((True, 0.0) if math.isnan(value) else (False, value) for value in data.tolist())
+            return repr(key), repr(stable_value(fields)), 0, values
+        return repr(key), repr(stable_value(fields)), 1, repr(data)
+
+    expected_by_key = sorted(expected, key=sort_key)
+    actual_by_key = sorted(actual, key=sort_key)
     for index, (left_item, right_item) in enumerate(zip(expected_by_key, actual_by_key)):
         if order_code == "parameter_order":
             left_item = normalized_parameter(left_item)
             right_item = normalized_parameter(right_item)
+        elif order_code == "array_order":
+            left_item, right_item = normalize_array_pair(left_item, right_item, options)
         compare_value(without_ordinal(left_item), without_ordinal(right_item), f"{path}[{index}]", report, options)
 
 

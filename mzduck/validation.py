@@ -9,7 +9,11 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+import numpy as np
+
+from .errors import UsageError
 from .file import MzDuckFile, fetch_dicts, reconstruct_v3_id
+from .import_v3 import normalize_mantissa_bits, round_float_mantissa
 from .schema import quote_identifier, schema_version, table_exists, validate_required_schema
 
 
@@ -108,6 +112,7 @@ def validate_v3(handle, report):
         validate_compact(conn, report)
         validate_rounded_intensity(handle, report)
         validate_array_precision(handle, report)
+        validate_mantissa_bits(handle, report)
         validate_manifest_relations(handle, report)
         return
     validate_dense_index(conn, "spectra", "spectrum_index", report)
@@ -121,6 +126,7 @@ def validate_v3(handle, report):
     validate_arrays(conn, report)
     validate_rounded_intensity(handle, report)
     validate_array_precision(handle, report)
+    validate_mantissa_bits(handle, report)
     validate_params(conn, report)
     validate_manifest_relations(handle, report)
 
@@ -167,6 +173,55 @@ def validate_rounded_intensity(handle, report):
             "rounded_intensity_fractional",
             f"{count} finite intensity values are fractional despite the recorded half-away-from-zero policy",
         )
+
+
+def validate_mantissa_bits(handle, report):
+    """Check that stored m/z and intensity arrays honour a declared mantissa policy."""
+    metadata = handle.metadata()
+    conn = handle.conn
+    widths = {"f32": 23, "f64": 52}
+    for role in ("mz", "intensity"):
+        policy = metadata.get(f"{role}_mantissa_bits")
+        if policy is None or policy == "full":
+            continue
+        try:
+            bits = normalize_mantissa_bits(policy, role)
+        except UsageError as exc:
+            report.add("error", "invalid_mantissa_bits", str(exc))
+            continue
+        sources = []
+        if table_exists(conn, "mgf") and not table_exists(conn, "spectrum_data"):
+            sources.append(("mgf", f"{role}_{{dtype}}", ""))
+        if table_exists(conn, "spectrum_data"):
+            sources.append(("spectrum_data", f"{role}_{{dtype}}", ""))
+        if role == "intensity" and table_exists(conn, "chromatogram_data"):
+            sources.append(("chromatogram_data", "intensity_{dtype}", ""))
+        if table_exists(conn, "auxiliary_arrays") and table_exists(conn, "array_definitions"):
+            sources.append((
+                "auxiliary_arrays x JOIN array_definitions a USING (definition_id)",
+                "x.values_{dtype}", f" AND a.role='{role}'",
+            ))
+        count = 0
+        for dtype, width in widths.items():
+            if bits >= width or not sources:
+                continue
+            selects = []
+            for table, column, extra in sources:
+                name = column.format(dtype=dtype)
+                selects.append(f"SELECT UNNEST({name}) AS value FROM {table} WHERE {name} IS NOT NULL{extra}")
+            result = conn.execute(" UNION ALL ".join(selects))
+            read_batches = getattr(result, "to_arrow_reader", None) or result.fetch_record_batch
+            with read_batches(65536) as batches:
+                for batch in batches:
+                    values = batch.column(0).to_numpy(zero_copy_only=False)
+                    rounded = round_float_mantissa(values, bits)
+                    count += np.count_nonzero(np.isfinite(values) & (values != rounded))
+        if count:
+            report.add(
+                "error",
+                "mantissa_bits_exceeded",
+                f"{count} finite {role} values carry more than the declared {bits} mantissa bits",
+            )
 
 
 def validate_array_precision(handle, report):

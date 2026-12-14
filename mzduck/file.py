@@ -12,6 +12,7 @@ from .container import open_container
 from .export_mgf import export_mgf
 from .export_mzml import export_mzml, v2_ms2_storage
 from .import_mzml import convert_mzml_to_mzduck
+from .import_v3 import DEFAULT_INTENSITY_MANTISSA_BITS, DEFAULT_MZ_MANTISSA_BITS
 from .reconstruction import (
     mgf_title_for_scan,
     promote_structural_scan_fields,
@@ -72,6 +73,8 @@ class MzDuckFile:
         round_intensity=True,
         mz_precision=32,
         intensity_precision=32,
+        mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+        intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
     ) -> "MzDuckFile":
         output = convert_mzml_to_mzduck(
             mzml_path,
@@ -98,6 +101,8 @@ class MzDuckFile:
             round_intensity=round_intensity,
             mz_precision=mz_precision,
             intensity_precision=intensity_precision,
+            mz_mantissa_bits=mz_mantissa_bits,
+            intensity_mantissa_bits=intensity_mantissa_bits,
         )
         return cls.open(output, read_only=False)
 

@@ -247,7 +247,7 @@ def test_round_intensity_defaults_preserve_float_dtype_and_diff_semantics(tiny_m
     exact_path = tmp_path / "exact.mzduck"
 
     with MzDuckFile.from_mzml(
-        source, exact_path, compute_sha256=False, round_intensity=False
+        source, exact_path, compute_sha256=False, round_intensity=False, intensity_mantissa_bits=None
     ) as exact:
         exact_first = exact.get_spectrum_by_index(0)
         exact_summary = exact_first["summary"]

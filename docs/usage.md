@@ -31,10 +31,11 @@ policies are explicit and independently reversible:
 ```bash
 mzduck convert input.mzML -o exact.mzduck --no-round-intensity --overwrite
 mzduck convert input.mzML -o parquet-v1 --parquet --no-parquet-v2 --overwrite
-mzduck mzml-mgf input.mzML -o exact-v1.mgf.parquet \
-  --no-round-intensity --no-parquet-v2 --overwrite
+mzduck mzml-mgf input.mzML -o full-precision-v1.mgf.parquet \
+  --no-round-intensity --mz-mantissa-bits 23 --intensity-mantissa-bits 23 \
+  --no-parquet-v2 --overwrite
 mzduck convert input.mzML -o high-precision.mzduck \
-  --mz64 --inten64 --overwrite
+  --mz64 --inten64 --mz-mantissa-bits 52 --intensity-mantissa-bits 52 --overwrite
 ```
 
 Rounding uses half-away-from-zero for finite intensity-array values before the
@@ -43,6 +44,26 @@ control m/z and intensity independently across spectrum, chromatogram, and
 auxiliary arrays. The defaults are `--mz32 --inten32`; raw/ASCII arrays,
 unrelated array roles, non-finite values, and TIC/base-peak/precursor scalars
 are unchanged.
+
+After the dtype conversion, normal floating-point values are rounded half away
+from zero to a fixed number of explicit mantissa bits. `--mz-mantissa-bits`
+defaults to `20` (relative error at most 2^-21, about 0.48 ppm).
+`--intensity-mantissa-bits` defaults to `13` (relative error at most 2^-14,
+about 6.1e-5). Zeroed low bits make
+the peak arrays compress much better: about 11-16% smaller MGF Parquet on
+PRIDE PXD042233 runs. Pass `23` (float32) or `52` (float64) to keep full
+precision; in Python, pass `mz_mantissa_bits=None` /
+`intensity_mantissa_bits=None`. The policy is recorded as
+`mz_mantissa_bits`/`intensity_mantissa_bits` run metadata (`full` when off)
+and as `mzduck_mz_mantissa_bits`/`mzduck_intensity_mantissa_bits` MGF Parquet
+KV metadata. `validate` checks stored values against it in full and compact
+mzDuck containers. `diff` accounts for each input's declared policy, including
+rounding at midpoints when their bit counts or dtypes differ.
+
+```bash
+mzduck mzml-mgf input.mzML -o full-precision.mgf.parquet \
+  --mz-mantissa-bits 23 --intensity-mantissa-bits 23 --overwrite
+```
 
 Content handling is explicit:
 

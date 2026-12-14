@@ -15,6 +15,7 @@ from .export_mgf import export_mgf_parquet, is_parquet_file
 from .diff import diff_paths, format_diff_text
 from .file import MzDuckFile
 from .import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
+from .import_v3 import DEFAULT_INTENSITY_MANTISSA_BITS, DEFAULT_MZ_MANTISSA_BITS
 from .validation import format_validation_text, validate_path
 
 
@@ -469,6 +470,26 @@ def add_array_precision_arguments(parser):
         const=64,
         help="store decoded intensity arrays as 64-bit floats",
     )
+    group.add_argument(
+        "--mz-mantissa-bits",
+        type=int,
+        default=DEFAULT_MZ_MANTISSA_BITS,
+        metavar="N",
+        help=(
+            "round stored m/z values half away from zero to N explicit mantissa bits "
+            "(1-52; relative error <= 2^-(N+1); 23 keeps full float32, 52 full float64)"
+        ),
+    )
+    group.add_argument(
+        "--intensity-mantissa-bits",
+        type=int,
+        default=DEFAULT_INTENSITY_MANTISSA_BITS,
+        metavar="N",
+        help=(
+            "round stored intensity values half away from zero to N explicit mantissa bits "
+            "(1-52; applied after --round-intensity; 23 keeps full float32, 52 full float64)"
+        ),
+    )
 
 
 def resolve_output(args, positional_name, parser):
@@ -540,6 +561,8 @@ def main(argv=None):
                     round_intensity=args.round_intensity,
                     mz_precision=args.mz_precision,
                     intensity_precision=args.intensity_precision,
+                    mz_mantissa_bits=args.mz_mantissa_bits,
+                    intensity_mantissa_bits=args.intensity_mantissa_bits,
                     index=args.index,
                     index_scan=args.index_scan,
                     index_scan_number=args.index_scan_number,
@@ -583,6 +606,8 @@ def main(argv=None):
                     round_intensity=args.round_intensity,
                     mz_precision=args.mz_precision,
                     intensity_precision=args.intensity_precision,
+                    mz_mantissa_bits=args.mz_mantissa_bits,
+                    intensity_mantissa_bits=args.intensity_mantissa_bits,
                 )
                 unresolved = int(handle.metadata().get("unresolved_error_count") or 0)
                 print_import_issues(handle)
@@ -608,6 +633,8 @@ def main(argv=None):
                 round_intensity=args.round_intensity,
                 mz_precision=args.mz_precision,
                 intensity_precision=args.intensity_precision,
+                mz_mantissa_bits=args.mz_mantissa_bits,
+                intensity_mantissa_bits=args.intensity_mantissa_bits,
                 start_scan=args.start_scan,
                 end_scan=args.end_scan,
                 _return_issue_count=True,

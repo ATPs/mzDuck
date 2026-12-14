@@ -228,3 +228,22 @@ This is the single rolling key-change log for the repository. Append new dated s
 ## 2026-12-11 17:06 Asia/Shanghai
 
 - bumped the package and CLI to `0.2.5` and prepared GitHub release notes for the mzML import and DuckDB storage updates
+
+## 2026-12-14 20:25 Asia/Shanghai
+
+- added mantissa-bit rounding of stored m/z and intensity arrays, on by default: `--mz-mantissa-bits 20` (≤ 0.48 ppm) and `--intensity-mantissa-bits 13` (≤ 6.1e-5 relative)
+  - half away from zero on the bit pattern, dtype kept
+  - `23`/`52` or Python `None` turns it off
+- recorded the policy in run metadata, manifest and MGF Parquet KV metadata; `validate` checks it (`mantissa_bits_exceeded`) and `diff` applies it
+- MGF Parquet 11–16% smaller on PRIDE PXD042233 runs; bumped to `0.2.6`; tests: 111 passed
+
+## 2026-12-14 20:26 Asia/Shanghai
+
+- Review the import and storage commits since `v0.2.4` and the pending mantissa-rounding changes. Reproduce suspected regressions and run the full test suite after fixes.
+- Preserve subnormal peak values and large integral intensities. Reject invalid mantissa counts and validate float arrays with the importer's rounding rules in both profiles.
+- Compare compact peak arrays and account for rounding boundaries across bit counts, storage dtypes, and integer intensity policies.
+- Passed 121 tests in Conda base and five validation regressions with DuckDB Python 1.2.0. The CLI validated and compared the bundled Parquet conversion successfully.
+
+## 2026-12-14 21:02 Asia/Shanghai
+
+- Prepared the reviewed mantissa-rounding changes for release as `v0.2.6`.

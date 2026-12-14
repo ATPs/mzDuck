@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 from .file import AmbiguousLookupError, MzDuckFile
 from .examples import example_data_path
@@ -10,6 +10,7 @@ from .diff import diff_paths
 from .validation import validate_path
 from .export_mgf import export_mgf_parquet, is_parquet_file
 from .import_mzml import convert_mzml_to_mgf_parquet, convert_mzml_to_parquet
+from .import_v3 import DEFAULT_INTENSITY_MANTISSA_BITS, DEFAULT_MZ_MANTISSA_BITS
 
 
 def from_mzml(
@@ -38,6 +39,8 @@ def from_mzml(
     round_intensity=True,
     mz_precision=32,
     intensity_precision=32,
+    mz_mantissa_bits=DEFAULT_MZ_MANTISSA_BITS,
+    intensity_mantissa_bits=DEFAULT_INTENSITY_MANTISSA_BITS,
 ):
     """Convert one mzML file into one mzDuck file."""
     return MzDuckFile.from_mzml(
@@ -65,6 +68,8 @@ def from_mzml(
         round_intensity=round_intensity,
         mz_precision=mz_precision,
         intensity_precision=intensity_precision,
+        mz_mantissa_bits=mz_mantissa_bits,
+        intensity_mantissa_bits=intensity_mantissa_bits,
     )
 
 
